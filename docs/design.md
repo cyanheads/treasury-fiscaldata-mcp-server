@@ -204,7 +204,7 @@ errors: [
   {
     reason: 'invalid_filter',
     code: JsonRpcErrorCode.ValidationError,
-    when: 'A filter value contains a comma, which the API reads as the start of another condition, so the call is refused before any request; or the API rejected a page-1 query with a filter or sort whose every field name exists on the endpoint and whose sort fields are all selected, so the filter or sort expression itself was refused',
+    when: 'A filter value contains a comma (refused before any request); a DATE field filter value is not a valid calendar date; a numeric field filter value cannot parse as its field type (HTTP 503 classified via bare meta.dataTypes probe); or the API rejected a page-1 query whose every field name exists and whose sort fields are all selected',
     recovery: 'Remove any comma from filter values: the API reads one as the start of another condition (write 1000, not 1,000). If none has one, resend without sort, then with one filter at a time, to find the expression the API refuses.',
   },
   {
@@ -238,11 +238,11 @@ z.object({
   mode: z.enum(['latest', 'date', 'series']).default('latest')
     .describe('"latest" returns the most recent day\'s record. "date" returns the record for a specific date. "series" returns a date range — use with start_date and end_date.'),
   date: z.string().optional()
-    .describe('ISO 8601 date (YYYY-MM-DD) for mode=date. Must be a business day; the API only records debt on days the market is open.'),
+    .describe('ISO 8601 date (YYYY-MM-DD) for mode=date. Non-business days (weekends, federal holidays, or unpublished recent dates) fall back to the most recent prior record within 7 days with a notice; dates strictly after today (US Eastern) fail as no_data_for_date.'),
   start_date: z.string().optional()
-    .describe('ISO 8601 start date for mode=series (inclusive). Fiscal Data has daily debt records back to 1993-04-01.'),
+    .describe('ISO 8601 start date (YYYY-MM-DD) for mode=series (inclusive). Fiscal Data has daily debt records back to 1993-04-01.'),
   end_date: z.string().optional()
-    .describe('ISO 8601 end date for mode=series (inclusive). Defaults to today.'),
+    .describe('ISO 8601 end date (YYYY-MM-DD) for mode=series (inclusive). Defaults to today.'),
   canvas_id: z.string().optional()
     .describe('Set any non-empty value to stage mode=series results as a DataCanvas table for SQL analysis — the value only requests staging; the server picks the table name. Staging also happens on its own when the range matches more than 500 rows. The assigned name (df_XXXXX_XXXXX) comes back in the output canvas_id; pass it to treasury_dataframe_describe, then treasury_dataframe_query. Requires CANVAS_PROVIDER_TYPE=duckdb.'),
 })
@@ -279,7 +279,7 @@ enrichment: {
   shown: z.number().optional().describe('Series rows returned inline.'),
   cap: z.number().optional().describe('The preview cap applied to the inline series array.'),
   notice: z.string().optional()
-    .describe('Guidance when the inline series is a preview, when the series was staged as a DataCanvas table, or when paging stopped before the full matched set.'),
+    .describe('Guidance when mode=date fell back to a prior business day within 7 days, when the inline series is a preview, when the series was staged as a DataCanvas table, or when paging stopped before the full matched set.'),
 }
 ```
 
@@ -291,15 +291,14 @@ errors: [
   {
     reason: 'no_data_for_date',
     code: JsonRpcErrorCode.NotFound,
-    when: 'No debt record exists for the requested date (API returns HTTP 200 with empty data[], not 404 — service layer must detect total-count: 0)',
-    recovery: 'Fiscal Data only records debt on business days from 1993-04-01 onward. Try the nearest business day, or use mode=series with a date range.',
+    when: 'mode=date was omitted, the requested date is strictly after today (US Eastern), or no debt record exists on or within 7 calendar days before the requested date (records start 1993-04-01)',
+    recovery: 'Debt records start 1993-04-01 and are published on federal business days. Pass a date on or before today (US Eastern), or use mode=latest / mode=series.',
   },
   {
     reason: 'invalid_filter',
     code: JsonRpcErrorCode.ValidationError,
-    when: 'A date value contains a comma, which the API would read as the start of another filter condition — the call is refused before any request',
+    when: 'A date value is malformed (not a valid calendar date in YYYY-MM-DD format) or contains a comma, which the API would read as the start of another filter condition — the call is refused before any request',
     recovery: 'Send date, start_date, and end_date as plain YYYY-MM-DD dates (e.g. 2026-05-28); no filter value can carry a comma.',
-    thrownBy: 'service',
   },
   {
     reason: 'upstream_schema_changed',
@@ -311,7 +310,7 @@ errors: [
 ]
 ```
 
-> **Implementation note:** "No data for date" is NOT an HTTP 4xx — the API returns `200 OK` with `{"data":[],"meta":{"total-count":0,...}}`. The service layer must detect `total-count === 0` and surface this as the `no_data_for_date` error, not rely on HTTP status.
+> **Implementation note:** `mode=date` rejects dates strictly after today in `America/New_York` (US Eastern) pre-flight with 0 requests (`no_data_for_date`, pointing to `mode=latest`) so near-future dates within 7 days of the latest publication never return an earlier day's figure. Otherwise it queries a single bounded 7-day window (`record_date:gte:<date-7d>,record_date:lte:<date>`, `sort=-record_date`, `page[size]=1`) in 1 upstream request. When `row.record_date !== requestedDate`, `ctx.enrich.notice(...)` discloses both dates (encoded via `quotedNotice` on `content[]`). When `data[]` is empty (e.g., before `1993-04-01`), the handler throws `no_data_for_date`.
 
 > **Coverage bound:** the earliest `debt_to_penny` record is `1993-04-01` — nothing exists before it, and 1993 holds 191 records, about nine months of business days. Every surface that names the bound says `1993-04-01`.
 
@@ -373,9 +372,8 @@ errors: [
   {
     reason: 'invalid_filter',
     code: JsonRpcErrorCode.ValidationError,
-    when: 'security_type, start_date, or end_date contains a comma, which the API would read as the start of another filter condition — the call is refused before any request',
+    when: 'start_date or end_date is not a valid YYYY-MM-DD calendar date, or security_type, start_date, or end_date contains a comma — refused before any request',
     recovery: 'Send security_type as one exact security_desc name and start_date/end_date as plain YYYY-MM-DD dates; no filter value can carry a comma. Omit security_type to see the names on offer.',
-    thrownBy: 'service',
   },
   {
     reason: 'upstream_schema_changed',
@@ -419,9 +417,9 @@ z.object({
   countries: z.array(z.string()).optional()
     .describe('Filter to specific countries by exact country name (e.g., ["Japan", "Germany", "France"]). Case-sensitive, matches the "country" field. Omit for every country in the quarter (~165).'),
   start_date: z.string().optional()
-    .describe('ISO 8601 start date for mode=series. Rates are published end-of-quarter (March 31, June 30, Sep 30, Dec 31).'),
+    .describe('ISO 8601 start date (YYYY-MM-DD) for mode=series. Rates are published end-of-quarter (March 31, June 30, Sep 30, Dec 31).'),
   end_date: z.string().optional()
-    .describe('ISO 8601 end date for mode=series.'),
+    .describe('ISO 8601 end date (YYYY-MM-DD) for mode=series.'),
   canvas_id: z.string().optional()
     .describe('Set any non-empty value to stage mode=series results as a DataCanvas table for SQL analysis — the value only requests staging; the server picks the table name. Staging also happens on its own when a series matches more than 500 rows, which multi-year multi-country pulls do (~19,000 rows for the full history). The assigned name (df_XXXXX_XXXXX) comes back in the output canvas_id; pass it to treasury_dataframe_describe, then treasury_dataframe_query. Requires CANVAS_PROVIDER_TYPE=duckdb.'),
 })
@@ -469,9 +467,8 @@ errors: [
   {
     reason: 'invalid_filter',
     code: JsonRpcErrorCode.ValidationError,
-    when: 'A countries entry, start_date, or end_date contains a comma, which the API would read as the start of another filter condition — the call is refused before any request',
+    when: 'start_date or end_date is not a valid YYYY-MM-DD calendar date, or a countries entry, start_date, or end_date contains a comma — refused before any request',
     recovery: 'Send each countries entry as one exact country name, listing several countries as separate entries, and start_date/end_date as plain YYYY-MM-DD dates; no filter value can carry a comma.',
-    thrownBy: 'service',
   },
   {
     reason: 'upstream_schema_changed',
@@ -608,14 +605,26 @@ errors: [
   {
     reason: 'invalid_sql',
     code: JsonRpcErrorCode.ValidationError,
-    when: 'SQL is not a SELECT, contains DDL/DML, or uses disallowed table functions',
+    when: 'SQL is not a SELECT, contains DDL/DML, uses disallowed table functions, fails to parse or prepare, or references file paths',
     recovery: 'Only SELECT statements are permitted. Reference dataframes by name from treasury_dataframe_describe.',
+  },
+  {
+    reason: 'sql_execution_error',
+    code: JsonRpcErrorCode.ValidationError,
+    when: 'A valid SELECT failed during execution on staged data (for example, casting a non-numeric or "null" string, an invalid regex or strptime pattern, numeric overflow, or invalid table-function arguments)',
+    recovery: 'Use TRY_CAST or NULLIF(..., \'null\') for string-typed staged columns, and call treasury_dataframe_describe to inspect column names and types.',
+  },
+  {
+    reason: 'register_as_clash',
+    code: JsonRpcErrorCode.ValidationError,
+    when: 'register_as names a dataframe table that already exists on this tenant\'s DataCanvas (case-insensitive)',
+    recovery: 'Choose a different register_as name; call treasury_dataframe_describe to list existing dataframe names.',
   },
   {
     reason: 'missing_table',
     code: JsonRpcErrorCode.NotFound,
     when: 'A df_<id> table named in the SQL is not on the canvas — its TTL expired, it was dropped, or it was never registered',
-    recovery: 'Call treasury_dataframe_describe to list live tables, or re-stage the rows by passing canvas_id to treasury_query_dataset, treasury_get_debt, treasury_get_interest_rates, or treasury_get_exchange_rates.',
+    recovery: 'Call treasury_dataframe_describe to list live tables, or re-stage the rows by passing canvas_id to treasury_query_dataset, or to treasury_get_debt, treasury_get_interest_rates, or treasury_get_exchange_rates with mode=series.',
   },
   {
     reason: 'invalid_query_bounds',
@@ -626,7 +635,7 @@ errors: [
 ]
 ```
 
-`missing_table` and `invalid_query_bounds` originate in the framework canvas layer, whose own messages and hints name in-process methods (`registerTable()`, `describe()`) and framework field names (`rowLimit`). The handler reroutes both through `ctx.fail`, replacing message and hint with this server's tool and parameter names — an MCP client can reach those, and cannot reach the framework's.
+`missing_table`, `invalid_query_bounds`, `register_as_clash`, `sql_execution_error`, and DuckDB's `sql_read_only`/`sql_parse_error` originate in the framework canvas layer. The handler maps `SQL_GATE_REASONS` plus explicit `DUCKDB_ERROR_REASONS.sqlReadOnly` and `DUCKDB_ERROR_REASONS.sqlParseError` onto `invalid_sql` (carrying `canvas_reason`, never spreading `Object.values(DUCKDB_ERROR_REASONS)` so `export_out_of_memory` `DatabaseError` faults pass through untouched). `sql_execution_error` preserves DuckDB's four class-specific hints (`Conversion`, `Invalid Input`, `Out of Range`, execution `Binder`) with the contract recovery as fallback. `missing_table`, `invalid_query_bounds`, and `register_as_clash` replace generic framework wording (including drop-assuming advice, since `TREASURY_DATAFRAME_DROP_ENABLED` defaults `false`) with this server's tool and parameter names, and `missing_table` and `register_as_clash` pass `literals: [tableName]` for code-span rendering on `content[]`.
 
 > **Implementation note (mirrors secedgar gold standard):** Use `ctx.enrich.notice(...)` in the handler for empty-result and row-cap conditions — not `format()` text — so the notice reaches both `structuredContent` (Claude Code) and `content[]` (Claude Desktop) automatically. Check `result.rowCount === 0`, then `result.truncated` (the `row_limit` cap), then `result.rowCount > result.rows.length` (the `preview` cap) after executing — in that order, since a `row_limit`-capped result satisfies neither of the arithmetic tests. `register_as` is forwarded to the canvas provider verbatim: neither this server's bridge nor the framework's `CanvasInstance.query()` checks it against the `df_XXXXX_XXXXX` shape, so its description must not assert one. The bridge does refuse a name the system-catalog deny would refuse in SQL (`duckdb_tables`, `pg_class`, …) with `system_catalog_access`, before any canvas is resolved: such a table is unreachable, and `duckdb_columns` / `duckdb_views` also break the canvas's own describe and later `register_as` calls for the tenant.
 
@@ -876,3 +885,15 @@ A call that starts with part of the budget already spent names that spend in its
 **Decision:** When a request that runs after the answer arrives and only adds guidance fails with `Timeout` or `ServiceUnavailable`, the tool returns the answer with a notice saying what could not be fetched and why. The caller's cancellation still rethrows; every other code ends the call. Requests that build the answer (main fetches, series pages, the exchange-rate newest-quarter probe, and the interest-rate span probes that pick the guidance) fail as before. Today the interest-rate month listing is the only request of the first kind.
 
 **Rationale:** Verified live: `{mode: latest, security_type: "Nope Bills"}` spent 29 s on the main query and 22 s on the listing, and ended as `Timeout retry_deadline_exceeded` at 50.0 s. That threw away an empty answer and a correct "no record carries that name" for want of a list of alternatives.
+
+### 21. Filtered `503` numeric mismatches are classified via one bare `meta.dataTypes` probe
+
+**Decision:** When a filtered `fetchPage` request receives HTTP `503`, the service sends at most one bare `?page[size]=1` probe per `fetchPage` call (memoized across retries, sharing the 50 s budget and caller signal) and checks each filter value against `meta.dataTypes`. Only numeric column types (`INTEGER`, `CURRENCY0`, `CURRENCY`, `NUMBER`, `PERCENTAGE`) are checked — `INTEGER` requires a 32-bit signed integer (`-2147483648..2147483647`), `CURRENCY0` requires a 64-bit signed integer (`-9223372036854775808..9223372036854775807`), and `CURRENCY`, `NUMBER`, and `PERCENTAGE` accept plain decimal/scientific numbers plus `NaN`/`Infinity`; `operator: "eq"` with literal `"null"` is always valid on numeric types. Any incompatible or out-of-range value (scalar or inside an `in` list) fails immediately as `invalid_filter` (`ValidationError`, zero retries) naming the field, value, and type with a type-specific recovery hint. Unfiltered `503`s, non-`503` 5xxs, `200`s, non-numeric columns (`DATE`, `YEAR`, `QUARTER`, `MONTH`, `DAY`, `STRING`), valid numeric values, or failed probes never trigger `invalid_filter` and keep retrying as `ServiceUnavailable` (capped at 5 total requests in a filtered outage).
+
+**Rationale:** Verified live across all 11 catalog `meta.dataTypes`: the Fiscal Data API returns `503 text/html` whenever a filter value cannot parse for a numeric column, while non-numeric columns return `200 OK` with `total-count: 0`. Column-level decimal acceptance varies even within the same `meta.dataTypes` (`mspd_table_1.total_mil_amt` accepts decimals while `operating_cash_balance.close_today_bal` rejects them), so pre-flight static validation would cause false rejections. Reacting only on filtered `503` mirrors Decision 16 (stateless, zero overhead on `200`, halves bad-filter requests from 4 to 2). `createEndpointFetcher` guards its comma-refusal rewrite with `value.includes(',')` so non-comma `invalid_filter` errors pass through intact.
+
+### 22. Calendar-validated `YYYY-MM-DD` date normalization across all tools
+
+**Decision:** Shared `src/services/fiscal-data/date-input.ts` trims and zero-pads unambiguous `YYYY-M-D` calendar dates to `YYYY-MM-DD` and rejects malformed, partial (`YYYY`, `YYYY-MM`), ambiguous slash, timestamp, or impossible calendar dates (`2026-02-30`, non-leap `2025-02-29`) as `invalid_filter` naming the parameter/field and `YYYY-MM-DD`. Convenience tools (`treasury_get_debt`, `treasury_get_interest_rates`, `treasury_get_exchange_rates`) validate pre-flight (0 requests) while preserving whitespace-only omission and comma-refusal precedence. `treasury_query_dataset` validates catalogued `DATE` fields pre-flight from `DATASETS` (0 extra requests, even when `fields=` omits the date column) and checks `envelope.meta.dataTypes` after `200` for off-catalog/unlisted `DATE` fields (firing one bare `?page[size]=1` probe when `fields=` omits an uncatalogued filter column whose value is not already a valid `YYYY-MM-DD` or `eq:null`, and re-fetching once on the shared budget when unpadded dates normalize), preserving `eq:null` and comma-refusal precedence. `scripts/verify-catalog.ts` enforces `meta.dataTypes` parity alongside `meta.labels`.
+
+**Rationale:** The Fiscal Data API compares `DATE` columns lexicographically as strings, so unpadded dates return 0 rows on `eq` and silently corrupt `gte`/`lte` ranges (`lte:2026-5-28` returns all rows; `gte:2025-7-31` drops all of 2025). Pre-flight static catalog lookup plus post-200 `meta.dataTypes` inspection avoids doubling requests on every generic query.
