@@ -9,7 +9,12 @@
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FiscalDataService } from '@/services/fiscal-data/fiscal-data-service.js';
+import { createEndpointFetcher } from '@/mcp-server/tools/endpoint-fetcher.js';
+import {
+  FiscalDataService,
+  initFiscalDataService,
+} from '@/services/fiscal-data/fiscal-data-service.js';
+import type { FilterCondition } from '@/services/fiscal-data/types.js';
 import {
   type Answer,
   delayed,
@@ -1224,5 +1229,752 @@ describe('FiscalDataService.fetchPage — request timeout', () => {
     // Nothing may fire after the exchange completes — neither timer nor fetch budget.
     await vi.advanceTimersByTimeAsync(4 * REQUEST_TIMEOUT_MS);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+/**
+ * Live `meta.dataTypes` maps captured from bare `?page[size]=1` probes on four
+ * catalog endpoints covering all 11 upstream dataTypes (`CURRENCY`, `CURRENCY0`,
+ * `INTEGER`, `NUMBER`, `PERCENTAGE`, `DATE`, `YEAR`, `QUARTER`, `MONTH`, `DAY`,
+ * `STRING`).
+ */
+const DEBT_DATA_TYPES: Record<string, string> = {
+  record_date: 'DATE',
+  debt_held_public_amt: 'CURRENCY',
+  intragov_hold_amt: 'CURRENCY',
+  tot_pub_debt_out_amt: 'CURRENCY',
+  src_line_nbr: 'INTEGER',
+  record_fiscal_year: 'YEAR',
+  record_fiscal_quarter: 'QUARTER',
+  record_calendar_year: 'YEAR',
+  record_calendar_quarter: 'QUARTER',
+  record_calendar_month: 'MONTH',
+  record_calendar_day: 'DAY',
+};
+
+const CASH_ENDPOINT = '/v1/accounting/dts/operating_cash_balance';
+const CASH_DATA_TYPES: Record<string, string> = {
+  record_date: 'DATE',
+  account_type: 'STRING',
+  close_today_bal: 'CURRENCY0',
+  open_today_bal: 'CURRENCY0',
+  src_line_nbr: 'INTEGER',
+};
+
+const INTEREST_ENDPOINT = '/v2/accounting/od/avg_interest_rates';
+const INTEREST_DATA_TYPES: Record<string, string> = {
+  record_date: 'DATE',
+  security_type_desc: 'STRING',
+  security_desc: 'STRING',
+  avg_interest_rate_amt: 'PERCENTAGE',
+  src_line_nbr: 'INTEGER',
+};
+
+const FX_ENDPOINT = '/v1/accounting/od/rates_of_exchange';
+const FX_DATA_TYPES: Record<string, string> = {
+  record_date: 'DATE',
+  country: 'STRING',
+  currency: 'STRING',
+  exchange_rate: 'NUMBER',
+  effective_date: 'DATE',
+  src_line_nbr: 'INTEGER',
+};
+
+/** A bare `?page[size]=1` 200 carrying live-shaped `meta.labels` and `meta.dataTypes`. */
+function dataTypesProbeOk(dataTypes: Record<string, string>): Response {
+  const fields = Object.keys(dataTypes);
+  return jsonOk(
+    JSON.stringify({
+      data: [Object.fromEntries(fields.map((f) => [f, 'null']))],
+      meta: {
+        count: 1,
+        labels: Object.fromEntries(fields.map((f) => [f, `Label for ${f}`])),
+        dataTypes,
+        dataFormats: {},
+        'total-count': 8459,
+        'total-pages': 8459,
+      },
+      links: { self: '', first: null, prev: null, next: null, last: null },
+    }),
+  );
+}
+
+/** Stubs `fetch` so `probeUrl(endpoint)` gets `probe` and every other URL gets `query`. */
+function upstreamFor(endpoint: string, query: Answer, probe: Answer) {
+  const targetProbeUrl = probeUrl(endpoint);
+  return vi.fn((input: FetchArgs[0], init?: FetchArgs[1]) =>
+    String(input) === targetProbeUrl ? probe(init) : query(init),
+  );
+}
+
+describe('FiscalDataService.fetchPage — 503 numeric filter type-mismatch classification', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each<[string, string, Record<string, string>, FilterCondition[], string, string, string]>([
+    [
+      'CURRENCY gt non-numeric',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }],
+      'tot_pub_debt_out_amt',
+      'abc',
+      'CURRENCY',
+    ],
+    [
+      'CURRENCY eq currency symbol',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'eq', value: '$5' }],
+      'tot_pub_debt_out_amt',
+      '$5',
+      'CURRENCY',
+    ],
+    [
+      'CURRENCY gte underscore separator',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gte', value: '1_000' }],
+      'tot_pub_debt_out_amt',
+      '1_000',
+      'CURRENCY',
+    ],
+    [
+      'CURRENCY lt hex literal',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'lt', value: '0x10' }],
+      'tot_pub_debt_out_amt',
+      '0x10',
+      'CURRENCY',
+    ],
+    [
+      'CURRENCY lte bare dot',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'lte', value: '.' }],
+      'tot_pub_debt_out_amt',
+      '.',
+      'CURRENCY',
+    ],
+    [
+      'CURRENCY gt bare minus',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: '-' }],
+      'tot_pub_debt_out_amt',
+      '-',
+      'CURRENCY',
+    ],
+    [
+      'CURRENCY gt null (only eq:null is valid)',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'null' }],
+      'tot_pub_debt_out_amt',
+      'null',
+      'CURRENCY',
+    ],
+    [
+      'CURRENCY in list with one bad member',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'in', value: ['100', 'abc'] }],
+      'tot_pub_debt_out_amt',
+      'abc',
+      'CURRENCY',
+    ],
+    [
+      'CURRENCY in list with null member',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'in', value: ['100', 'null'] }],
+      'tot_pub_debt_out_amt',
+      'null',
+      'CURRENCY',
+    ],
+    [
+      'INTEGER eq non-numeric',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'eq', value: 'abc' }],
+      'src_line_nbr',
+      'abc',
+      'INTEGER',
+    ],
+    [
+      'INTEGER eq decimal',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'eq', value: '1.5' }],
+      'src_line_nbr',
+      '1.5',
+      'INTEGER',
+    ],
+    [
+      'INTEGER eq trailing .0',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'eq', value: '1.0' }],
+      'src_line_nbr',
+      '1.0',
+      'INTEGER',
+    ],
+    [
+      'INTEGER eq scientific notation',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'eq', value: '1e2' }],
+      'src_line_nbr',
+      '1e2',
+      'INTEGER',
+    ],
+    [
+      'INTEGER eq NaN',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'eq', value: 'NaN' }],
+      'src_line_nbr',
+      'NaN',
+      'INTEGER',
+    ],
+    [
+      'INTEGER gt null',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'gt', value: 'null' }],
+      'src_line_nbr',
+      'null',
+      'INTEGER',
+    ],
+    [
+      'CURRENCY0 gt decimal',
+      CASH_ENDPOINT,
+      CASH_DATA_TYPES,
+      [{ field: 'close_today_bal', operator: 'gt', value: '100.5' }],
+      'close_today_bal',
+      '100.5',
+      'CURRENCY0',
+    ],
+    [
+      'NUMBER gt non-numeric',
+      FX_ENDPOINT,
+      FX_DATA_TYPES,
+      [{ field: 'exchange_rate', operator: 'gt', value: 'abc' }],
+      'exchange_rate',
+      'abc',
+      'NUMBER',
+    ],
+    [
+      'PERCENTAGE gt percent sign',
+      INTEREST_ENDPOINT,
+      INTEREST_DATA_TYPES,
+      [{ field: 'avg_interest_rate_amt', operator: 'gt', value: '3.5%' }],
+      'avg_interest_rate_amt',
+      '3.5%',
+      'PERCENTAGE',
+    ],
+    [
+      'multi-filter with valid date and bad numeric',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [
+        { field: 'record_date', operator: 'gte', value: '2025-01-01' },
+        { field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' },
+      ],
+      'tot_pub_debt_out_amt',
+      'abc',
+      'CURRENCY',
+    ],
+  ])(
+    'fails immediately in 2 requests as invalid_filter for %s',
+    async (_label, endpoint, dataTypes, filters, expectedField, expectedValue, expectedType) => {
+      const fetchMock = upstreamFor(
+        endpoint,
+        answer(() => htmlPage(503)),
+        answer(() => dataTypesProbeOk(dataTypes)),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const error = await rejectionOf(
+        new FiscalDataService().fetchPage(createMockContext(), endpoint, { filters, pageSize: 1 }),
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(String(fetchMock.mock.calls[1]?.[0])).toBe(probeUrl(endpoint));
+      expect(error).toBeInstanceOf(McpError);
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.message).toContain(expectedField);
+      expect(error.message).toContain(expectedValue);
+      expect(error.message).toContain(expectedType);
+      expect(error.data).toMatchObject({
+        reason: 'invalid_filter',
+        endpoint,
+        field: expectedField,
+        value: expectedValue,
+        expectedType,
+      });
+      const hint = (error.data as { recovery?: { hint?: string } }).recovery?.hint ?? '';
+      expect(hint.length).toBeGreaterThan(20);
+      expect(hint).toContain(expectedField);
+      if (expectedType === 'INTEGER' || expectedType === 'CURRENCY0') {
+        expect(hint).toMatch(/integer/i);
+      } else {
+        expect(hint).toMatch(/numeric/i);
+      }
+    },
+  );
+
+  it.each<[string, string, Record<string, string>, FilterCondition[]]>([
+    [
+      'CURRENCY negative decimal',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: '-100.50' }],
+    ],
+    [
+      'CURRENCY leading dot decimal',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: '.5' }],
+    ],
+    [
+      'CURRENCY trailing dot decimal',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: '100.' }],
+    ],
+    [
+      'CURRENCY plus sign and scientific notation',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: '+1e10' }],
+    ],
+    [
+      'CURRENCY whitespace-padded decimal',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: ' 100 ' }],
+    ],
+    [
+      'CURRENCY NaN (case-insensitive)',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'eq', value: 'nan' }],
+    ],
+    [
+      'CURRENCY -Infinity',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: '-Infinity' }],
+    ],
+    [
+      'CURRENCY eq:null',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'tot_pub_debt_out_amt', operator: 'eq', value: 'null' }],
+    ],
+    [
+      'INTEGER signed and padded values',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'in', value: ['-1', '+1', ' 2 '] }],
+    ],
+    [
+      'INTEGER eq:null',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'eq', value: 'null' }],
+    ],
+    [
+      'INTEGER INT32 upper bound (2147483647)',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'eq', value: '2147483647' }],
+    ],
+    [
+      'INTEGER INT32 lower bound (-2147483648)',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'src_line_nbr', operator: 'eq', value: '-2147483648' }],
+    ],
+    [
+      'CURRENCY0 INT64 upper bound (9223372036854775807)',
+      CASH_ENDPOINT,
+      CASH_DATA_TYPES,
+      [{ field: 'close_today_bal', operator: 'gt', value: '9223372036854775807' }],
+    ],
+    [
+      'CURRENCY0 eq:null',
+      CASH_ENDPOINT,
+      CASH_DATA_TYPES,
+      [{ field: 'close_today_bal', operator: 'eq', value: 'null' }],
+    ],
+    [
+      'DATE non-numeric column',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'record_date', operator: 'gte', value: 'abc' }],
+    ],
+    [
+      'YEAR non-numeric column',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'record_fiscal_year', operator: 'eq', value: 'abc' }],
+    ],
+    [
+      'QUARTER non-numeric column',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'record_fiscal_quarter', operator: 'eq', value: 'abc' }],
+    ],
+    [
+      'MONTH non-numeric column',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'record_calendar_month', operator: 'eq', value: 'abc' }],
+    ],
+    [
+      'DAY non-numeric column',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'record_calendar_day', operator: 'eq', value: 'abc' }],
+    ],
+    [
+      'STRING non-numeric column',
+      FX_ENDPOINT,
+      FX_DATA_TYPES,
+      [{ field: 'country', operator: 'eq', value: 'abc' }],
+    ],
+    [
+      'unknown field absent from meta.dataTypes',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      [{ field: 'unlisted_col', operator: 'eq', value: 'abc' }],
+    ],
+  ])(
+    'keeps retrying 503 as ServiceUnavailable for %s',
+    async (_label, endpoint, dataTypes, filters) => {
+      const fetchMock = upstreamFor(
+        endpoint,
+        answer(() => htmlPage(503)),
+        answer(() => dataTypesProbeOk(dataTypes)),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const settled = rejectionOf(
+        new FiscalDataService().fetchPage(createMockContext(), endpoint, { filters, pageSize: 1 }),
+      );
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      const error = await settled;
+
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { status: 503, endpoint, retryable: true },
+      });
+      expect(error.data).not.toHaveProperty('reason');
+      expect(error.message).toContain('failed after 4 attempts');
+      // 4 filtered attempts + 1 memoized bare meta.dataTypes probe.
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    },
+  );
+
+  it.each([
+    [
+      'INTEGER above INT32 max',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      'src_line_nbr',
+      '2147483648',
+      'INTEGER',
+      '32-bit signed integer',
+    ],
+    [
+      'INTEGER below INT32 min',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      'src_line_nbr',
+      '-2147483649',
+      'INTEGER',
+      '32-bit signed integer',
+    ],
+    [
+      'INTEGER huge overflow',
+      ENDPOINT,
+      DEBT_DATA_TYPES,
+      'src_line_nbr',
+      '99999999999999999999999999',
+      'INTEGER',
+      '32-bit signed integer',
+    ],
+    [
+      'CURRENCY0 above INT64 max',
+      CASH_ENDPOINT,
+      CASH_DATA_TYPES,
+      'close_today_bal',
+      '9223372036854775808',
+      'CURRENCY0',
+      '64-bit signed integer',
+    ],
+    [
+      'CURRENCY0 below INT64 min',
+      CASH_ENDPOINT,
+      CASH_DATA_TYPES,
+      'close_today_bal',
+      '-9223372036854775809',
+      'CURRENCY0',
+      '64-bit signed integer',
+    ],
+  ])(
+    'classifies %s overflow 503 as invalid_filter in 2 requests with zero retries',
+    async (_label, endpoint, dataTypes, field, badValue, expectedType, hintSubstring) => {
+      const fetchMock = upstreamFor(
+        endpoint,
+        answer(() => htmlPage(503)),
+        answer(() => dataTypesProbeOk(dataTypes)),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const error = await rejectionOf(
+        new FiscalDataService().fetchPage(createMockContext(), endpoint, {
+          filters: [{ field, operator: 'eq', value: badValue }],
+          pageSize: 1,
+        }),
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'invalid_filter',
+          endpoint,
+          field,
+          value: badValue,
+          expectedType,
+        },
+      });
+      expect((error.data?.recovery as { hint?: string } | undefined)?.hint).toContain(
+        hintSubstring,
+      );
+    },
+  );
+
+  it('sends no probe for unfiltered 503, non-503 5xx with filters, or 200 with filters', async () => {
+    const unfiltered503 = vi.fn((_input: FetchArgs[0]) => Promise.resolve(htmlPage(503)));
+    vi.stubGlobal('fetch', unfiltered503);
+    const s1 = rejectionOf(new FiscalDataService().fetchPage(createMockContext(), ENDPOINT, {}));
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    await s1;
+    expect(unfiltered503).toHaveBeenCalledTimes(4);
+    expect(unfiltered503.mock.calls.every(([u]) => String(u) !== PROBE_URL)).toBe(true);
+
+    const filtered502 = vi.fn((_input: FetchArgs[0]) => Promise.resolve(htmlPage(502)));
+    vi.stubGlobal('fetch', filtered502);
+    const s2 = rejectionOf(
+      new FiscalDataService().fetchPage(createMockContext(), ENDPOINT, {
+        filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    await s2;
+    expect(filtered502).toHaveBeenCalledTimes(4);
+    expect(filtered502.mock.calls.every(([u]) => String(u) !== PROBE_URL)).toBe(true);
+
+    const ok200 = vi.fn(() => Promise.resolve(jsonOk(envelopeBody([]))));
+    vi.stubGlobal('fetch', ok200);
+    await new FiscalDataService().fetchPage(createMockContext(), ENDPOINT, {
+      filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: '100' }],
+    });
+    expect(ok200).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to retryable ServiceUnavailable when the 503 bare probe also returns 503 or lacks meta.dataTypes', async () => {
+    const outageMock = upstreamFor(
+      ENDPOINT,
+      answer(() => htmlPage(503)),
+      answer(() => htmlPage(503)),
+    );
+    vi.stubGlobal('fetch', outageMock);
+    const p1 = rejectionOf(
+      new FiscalDataService().fetchPage(createMockContext(), ENDPOINT, {
+        filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    const e1 = await p1;
+    expect(e1).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { status: 503, endpoint: ENDPOINT, retryable: true },
+    });
+    expect(e1.data).not.toHaveProperty('reason');
+    // 4 filtered attempts + 1 memoized bare probe (capped at 5 in an outage).
+    expect(outageMock).toHaveBeenCalledTimes(5);
+
+    const noMetaMock = upstreamFor(
+      ENDPOINT,
+      answer(() => htmlPage(503)),
+      answer(() => jsonOk(JSON.stringify({ data: [], meta: { labels: {} } }))),
+    );
+    vi.stubGlobal('fetch', noMetaMock);
+    const p2 = rejectionOf(
+      new FiscalDataService().fetchPage(createMockContext(), ENDPOINT, {
+        filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    const e2 = await p2;
+    expect(e2).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { status: 503, endpoint: ENDPOINT, retryable: true },
+    });
+    expect(e2.data).not.toHaveProperty('reason');
+    expect(noMetaMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('caps a stalled 503 bare probe to one attempt and still honors the shared 50 s budget', async () => {
+    const stalledMock = upstreamFor(
+      ENDPOINT,
+      answer(() => htmlPage(503)),
+      hang,
+    );
+    vi.stubGlobal('fetch', stalledMock);
+
+    const pending = rejectionOf(
+      new FiscalDataService().fetchPage(createMockContext(), ENDPOINT, {
+        filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }],
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    const err = await pending;
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { status: 503, endpoint: ENDPOINT, retryable: true },
+    });
+    expect(stalledMock).toHaveBeenCalledTimes(5);
+
+    // When prior spend leaves less than the 30 s probe timer, the shared 50 s budget still cuts it off.
+    const budgetStart = Date.now() - 25_000;
+    let settled = false;
+    const budgeted = rejectionOf(
+      new FiscalDataService().fetchPage(createMockContext(), ENDPOINT, {
+        filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }],
+        budgetStart,
+      }),
+    ).finally(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(24_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(true);
+    expect(await budgeted).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: { reason: 'retry_deadline_exceeded' },
+    });
+  });
+
+  it('rethrows caller cancellation landing during the 503 bare probe without retrying', async () => {
+    const fetchMock = upstreamFor(
+      ENDPOINT,
+      answer(() => htmlPage(503)),
+      hang,
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const controller = new AbortController();
+
+    const pending = new FiscalDataService()
+      .fetchPage(createMockContext({ signal: controller.signal }), ENDPOINT, {
+        filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }],
+      })
+      .catch((err: unknown) => err);
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const error = await pending;
+    expect((error as Error).name).toBe('AbortError');
+    expect(error).not.toBeInstanceOf(McpError);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('createEndpointFetcher — invalid_filter comma guard', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('rewrites comma invalid_filter errors but preserves non-comma numeric invalid_filter errors', async () => {
+    initFiscalDataService();
+    const ctx = createMockContext({
+      errors: [
+        {
+          reason: 'invalid_filter',
+          code: JsonRpcErrorCode.ValidationError,
+          when: 'Invalid filter',
+          recovery: 'Remove any comma from the input and try again.',
+        },
+        {
+          reason: 'upstream_schema_changed',
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          when: 'Schema changed',
+          recovery: 'Check the upstream endpoint fields.',
+        },
+      ],
+    });
+    const fetchPage = createEndpointFetcher({
+      budgetStart: Date.now(),
+      ctx,
+      endpoint: ENDPOINT,
+      inputFor: (field) => field,
+      reads: ['record_date'],
+    });
+
+    // Comma refusal gets rewritten to the convenience-tool comma message.
+    const commaErr = await rejectionOf(
+      fetchPage({
+        filters: [{ field: 'record_date', operator: 'eq', value: '2026-05-28,x:eq:1' }],
+      }),
+    );
+    expect(commaErr.message).toContain('contains a comma');
+    expect(commaErr.data).toMatchObject({
+      reason: 'invalid_filter',
+      input: 'record_date',
+      value: '2026-05-28,x:eq:1',
+    });
+
+    // Non-comma 503 numeric type mismatch preserves its service message and recovery hint.
+    vi.stubGlobal(
+      'fetch',
+      upstreamFor(
+        ENDPOINT,
+        answer(() => htmlPage(503)),
+        answer(() => dataTypesProbeOk(DEBT_DATA_TYPES)),
+      ),
+    );
+    const numErr = await rejectionOf(
+      fetchPage({ filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }] }),
+    );
+    expect(numErr.message).not.toContain('contains a comma');
+    expect(numErr.message).toContain('tot_pub_debt_out_amt');
+    expect(numErr.message).toContain('CURRENCY');
+    expect(numErr.data).toMatchObject({
+      reason: 'invalid_filter',
+      field: 'tot_pub_debt_out_amt',
+      value: 'abc',
+      expectedType: 'CURRENCY',
+    });
+    expect(String((numErr.data as { recovery?: { hint?: string } }).recovery?.hint)).toMatch(
+      /numeric/i,
+    );
   });
 });

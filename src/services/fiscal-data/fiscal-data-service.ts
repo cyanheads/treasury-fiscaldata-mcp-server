@@ -63,6 +63,27 @@ const FieldLabelsSchema = z.object({
   meta: z.object({ labels: z.record(z.string(), z.unknown()) }),
 });
 
+/** A bare request's answer, read for `meta.dataTypes` on a filtered HTTP 503. */
+const FieldDataTypesSchema = z.object({
+  meta: z.object({ dataTypes: z.record(z.string(), z.string()) }),
+});
+
+/**
+ * Upstream `meta.dataTypes` categories whose SQL parsers answer a malformed
+ * filter value with `503 text/html`. Non-numeric types (`DATE`, `YEAR`,
+ * `QUARTER`, `MONTH`, `DAY`, `STRING`) answer `200` and are never classified
+ * as `invalid_filter` on a 503.
+ */
+const INTEGER_DATA_TYPES = new Set(['INTEGER', 'CURRENCY0']);
+const DECIMAL_DATA_TYPES = new Set(['CURRENCY', 'NUMBER', 'PERCENTAGE']);
+const INTEGER_VALUE_RE = /^\s*[+-]?\d+\s*$/;
+const INT32_MIN = -2_147_483_648n;
+const INT32_MAX = 2_147_483_647n;
+const INT64_MIN = -9_223_372_036_854_775_808n;
+const INT64_MAX = 9_223_372_036_854_775_807n;
+const DECIMAL_VALUE_RE = /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
+const SPECIAL_FLOAT_RE = /^\s*(?:nan|[+-]?infinity)\s*$/i;
+
 /** The selection and page one request asks for, and the budget it draws on. */
 interface PageOptions {
   /**
@@ -108,6 +129,9 @@ export class FiscalDataService {
    * classified by status, never by content type:
    * - 404 → `invalid_endpoint` for a request with no fields, filter, sort, or
    *   later page; otherwise a bare probe decides ({@link classifyRejectedQuery})
+   * - 503 with filters → one bare probe reading `meta.dataTypes` distinguishes
+   *   a numeric filter type mismatch (`invalid_filter`, 0 retries) from a real
+   *   outage ({@link classifyNumericFilterMismatch})
    * - 4xx JSON `{"error":…,"message":…}` naming a field, an operator, or a page
    *   → `invalid_field` / `invalid_filter` / `page_out_of_range`
    * - 5xx → retryable `ServiceUnavailable`; any other 4xx → that status's code
@@ -138,10 +162,16 @@ export class FiscalDataService {
     }
     ctx.log.debug('Fetching Fiscal Data', { endpoint });
 
+    let numeric503Probed = false;
+
     return await withRetry(
       async ({ signal }) => {
         const response = await this.exchange(url, endpoint, signal);
-        if (!response.ok) throw await this.rejection(response, endpoint, options, signal);
+        if (!response.ok) {
+          const allowNumeric503Probe = !numeric503Probed;
+          if (response.status === 503 && options.filters?.length) numeric503Probed = true;
+          throw await this.rejection(response, endpoint, options, signal, allowNumeric503Probe);
+        }
         return parseEnvelope(response.body, endpoint);
       },
       {
@@ -209,12 +239,22 @@ export class FiscalDataService {
     endpoint: string,
     options: PageOptions,
     signal: AbortSignal,
+    allowNumeric503Probe: boolean,
   ): Promise<McpError> {
     const { status } = response;
     if (status === 404) {
       return carriesQuery(options)
         ? await this.classifyRejectedQuery(endpoint, options, signal)
         : invalidEndpoint(endpoint);
+    }
+
+    if (status === 503 && allowNumeric503Probe && options.filters?.length) {
+      const classified = await this.classifyNumericFilterMismatch(
+        endpoint,
+        options.filters,
+        signal,
+      );
+      if (classified) return classified;
     }
 
     const parsed = ApiErrorBodySchema.safeParse(parseJson(response.body));
@@ -328,6 +368,84 @@ export class FiscalDataService {
     );
   }
 
+  /**
+   * The API answers a type-mismatched value on a numeric column (`INTEGER`,
+   * `CURRENCY0`, `CURRENCY`, `NUMBER`, `PERCENTAGE`) with `503 text/html`.
+   * On a filtered 503, one bare `?page[size]=1` probe reads `meta.dataTypes`
+   * within the shared signal/budget; if a filter value does not match its
+   * numeric type (with `eq:null` always allowed), fail immediately as
+   * `invalid_filter` with zero retries. Any probe failure, non-200 answer,
+   * missing `meta.dataTypes`, non-numeric column, or valid numeric value
+   * returns `undefined` so the normal retryable `ServiceUnavailable` path runs.
+   */
+  private async classifyNumericFilterMismatch(
+    endpoint: string,
+    filters: readonly FilterCondition[],
+    signal: AbortSignal,
+  ): Promise<McpError | undefined> {
+    const probeUrl = `${BASE_URL}${endpoint}?${new URLSearchParams({ 'page[size]': '1' })}`;
+    let probe: Exchange;
+    try {
+      probe = await this.exchange(probeUrl, endpoint, signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return;
+    }
+
+    if (probe.status !== 200) return;
+
+    const parsed = FieldDataTypesSchema.safeParse(parseJson(probe.body));
+    if (!parsed.success) return;
+
+    const { dataTypes } = parsed.data.meta;
+    for (const filter of filters) {
+      if (!Object.hasOwn(dataTypes, filter.field)) continue;
+      const expectedType = dataTypes[filter.field];
+      if (
+        expectedType === undefined ||
+        (!INTEGER_DATA_TYPES.has(expectedType) && !DECIMAL_DATA_TYPES.has(expectedType))
+      ) {
+        continue;
+      }
+
+      const values =
+        filter.operator === 'in'
+          ? Array.isArray(filter.value)
+            ? filter.value
+            : [filter.value]
+          : [Array.isArray(filter.value) ? (filter.value[0] ?? '') : filter.value];
+
+      for (const badValue of values) {
+        if (filter.operator === 'eq' && badValue === 'null') continue;
+        if (isValidNumericFilterValue(expectedType, badValue)) continue;
+
+        const isIntOverflow =
+          INTEGER_DATA_TYPES.has(expectedType) && INTEGER_VALUE_RE.test(badValue);
+        const hint = isIntOverflow
+          ? expectedType === 'INTEGER'
+            ? `Pass a 32-bit signed integer value for ${filter.field} (${expectedType}) between -2147483648 and 2147483647, or use eq with "null".`
+            : `Pass a 64-bit signed integer value for ${filter.field} (${expectedType}) between -9223372036854775808 and 9223372036854775807, or use eq with "null".`
+          : INTEGER_DATA_TYPES.has(expectedType)
+            ? `Pass a plain integer value for ${filter.field} (${expectedType}) with no decimals, currency symbols, or thousands separators (e.g. 1000, not $1,000 or 100.5), or use eq with "null".`
+            : `Pass a plain numeric value for ${filter.field} (${expectedType}) with no currency symbols, percent signs, or thousands separators (e.g. 100 or 3.5, not $5 or 3.5%), or use eq with "null".`;
+
+        return validationError(
+          `Filter value ${JSON.stringify(badValue)} for field ${JSON.stringify(filter.field)} is not a valid ${expectedType} on endpoint "${endpoint}".`,
+          {
+            reason: 'invalid_filter',
+            endpoint,
+            field: filter.field,
+            value: badValue,
+            expectedType,
+            recovery: { hint },
+          },
+        );
+      }
+    }
+
+    return;
+  }
+
   /** Build a full URL from an endpoint path and query parameters. */
   private buildUrl(endpoint: string, options: PageOptions): string {
     const params = new URLSearchParams();
@@ -349,6 +467,18 @@ export class FiscalDataService {
     const qs = params.toString();
     return `${BASE_URL}${endpoint}${qs ? `?${qs}` : ''}`;
   }
+}
+
+/** Whether `value` is accepted by the Fiscal Data API's parser for numeric type `expectedType`. */
+function isValidNumericFilterValue(expectedType: string, value: string): boolean {
+  if (INTEGER_DATA_TYPES.has(expectedType)) {
+    if (!INTEGER_VALUE_RE.test(value)) return false;
+    const n = BigInt(value.trim());
+    return expectedType === 'INTEGER'
+      ? n >= INT32_MIN && n <= INT32_MAX
+      : n >= INT64_MIN && n <= INT64_MAX;
+  }
+  return DECIMAL_VALUE_RE.test(value) || SPECIAL_FLOAT_RE.test(value);
 }
 
 /** `text` parsed as JSON, or undefined when it is not JSON. */

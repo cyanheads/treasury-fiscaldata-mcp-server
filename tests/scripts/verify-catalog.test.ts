@@ -26,7 +26,11 @@ function entry(endpoint: string, fieldNames: string[], name = 'Sample Dataset'):
   };
 }
 
-const live = (fields: string[]): ProbeResult => ({ ok: true, fields });
+const live = (fields: string[], dataTypes?: Record<string, string>): ProbeResult => ({
+  ok: true,
+  fields,
+  ...(dataTypes ? { dataTypes } : {}),
+});
 
 describe('auditEntry', () => {
   it('reports nothing when every listed field exists and nothing upstream is missed', () => {
@@ -108,6 +112,30 @@ describe('auditEntry', () => {
 
     expect(finding.name).toBe('Treasury Offset Program');
     expect(finding.endpoint).toBe('/v1/debt/top/top_state');
+  });
+
+  it('blocks when live meta.dataTypes disagrees with a catalogued field type', () => {
+    const finding = auditEntry(
+      {
+        ...entry('/v1/accounting/od/upcoming_auctions', ['record_date', 'offering_amt']),
+        fields: [
+          { name: 'record_date', label: 'Record Date', type: 'DATE' },
+          { name: 'offering_amt', label: 'Offering Amount', type: 'CURRENCY0' },
+        ],
+      },
+      live(['record_date', 'offering_amt'], {
+        record_date: 'DATE',
+        offering_amt: 'CURRENCY',
+      }),
+    );
+
+    expect(finding.typeMismatches).toEqual([
+      { field: 'offering_amt', catalog: 'CURRENCY0', live: 'CURRENCY' },
+    ]);
+    expect(isBlocking(finding)).toBe(true);
+    expect(renderReport([finding])).toContain('offering_amt');
+    expect(renderReport([finding])).toContain('CURRENCY0');
+    expect(renderReport([finding])).toContain('CURRENCY');
   });
 });
 

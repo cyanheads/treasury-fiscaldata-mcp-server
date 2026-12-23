@@ -38,9 +38,11 @@ interface EndpointFetcherOptions {
  * Every field name, operator, and sort term a convenience tool sends is fixed in
  * its source; the caller supplies only values. So the service's `invalid_field`
  * is the API's schema moving, and becomes `upstream_schema_changed`. Its
- * `invalid_filter` naming a field and value is the pre-flight refusal of a
- * comma inside a value, and is re-raised naming the tool input the value came
- * from. Every other failure passes through.
+ * `invalid_filter` naming a field and a comma-containing value is the
+ * pre-flight refusal of a comma inside a value, and is re-raised naming the
+ * tool input the value came from. Non-comma `invalid_filter` errors (such as a
+ * numeric type mismatch classified on 503) and every other failure pass
+ * through with their original message and recovery.
  *
  * A 200 is read too: `meta.labels` lists every field a request selected, or
  * every field the endpoint has when it selected none, so each field the request
@@ -65,7 +67,12 @@ export function createEndpointFetcher({
       if (reason === 'invalid_field') {
         throw ctx.fail('upstream_schema_changed', error.message, { endpoint }, { cause: error });
       }
-      if (reason === 'invalid_filter' && typeof field === 'string' && typeof value === 'string') {
+      if (
+        reason === 'invalid_filter' &&
+        typeof field === 'string' &&
+        typeof value === 'string' &&
+        value.includes(',')
+      ) {
         const input = inputFor(field, value);
         throw ctx.fail(
           'invalid_filter',
