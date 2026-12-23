@@ -1,6 +1,6 @@
 # treasury-fiscaldata-mcp-server - Directory Structure
 
-Generated on: 2026-11-16 10:37:54
+Generated on: 2026-12-23 19:37:49
 
 ```text
 treasury-fiscaldata-mcp-server/
@@ -171,6 +171,7 @@ treasury-fiscaldata-mcp-server/
 │   │   │   └── canvas-bridge.ts
 │   │   └── fiscal-data/
 │   │       ├── datasets.ts
+│   │       ├── date-input.ts
 │   │       ├── fiscal-data-service.ts
 │   │       └── types.ts
 │   └── index.ts
@@ -192,6 +193,7 @@ treasury-fiscaldata-mcp-server/
 │   │   └── verify-catalog.test.ts
 │   ├── services/
 │   │   ├── canvas-bridge.test.ts
+│   │   ├── date-input.test.ts
 │   │   └── fiscal-data-service.test.ts
 │   └── tools/
 │       ├── dataframe-describe.tool.test.ts
@@ -228,6 +230,7 @@ treasury-fiscaldata-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-23
+
+Classify numeric 503 filter mismatches immediately, validate and normalize YYYY-MM-DD dates across query tools, fall back within 7 days on non-business debt dates, declare DuckDB refusal reasons in treasury_dataframe_query, and adopt mcp-ts-core ^0.13.27 with opt-in usage reporting.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-11-16 · ⚠️ Breaking
 
 Rejected queries report the reason the API implies instead of a missing endpoint, table cells read back exactly as structuredContent, concurrent stagings share one canvas, and DuckDB metadata-view names are refused in dataframe SQL and as register_as targets (breaking).
