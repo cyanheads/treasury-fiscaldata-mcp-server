@@ -15,6 +15,7 @@ import type { FiscalDataEnvelope } from '@/services/fiscal-data/types.js';
 import {
   envelopeBody,
   hang,
+  htmlPage,
   jsonOk,
   labelsOk,
   notFoundText,
@@ -1210,5 +1211,525 @@ describe('rejected and stalled queries through the real service, on both surface
       data: { reason: 'retry_deadline_exceeded' },
     });
     expect(contentText(result.content)).toContain(error.message);
+  });
+
+  describe('503 numeric filter type-mismatch classification (#34)', () => {
+    const DEBT_DATA_TYPES: Record<string, string> = {
+      record_date: 'DATE',
+      debt_held_public_amt: 'CURRENCY',
+      intragov_hold_amt: 'CURRENCY',
+      tot_pub_debt_out_amt: 'CURRENCY',
+      src_line_nbr: 'INTEGER',
+      record_fiscal_year: 'YEAR',
+      record_fiscal_quarter: 'QUARTER',
+      record_calendar_year: 'YEAR',
+      record_calendar_quarter: 'QUARTER',
+      record_calendar_month: 'MONTH',
+      record_calendar_day: 'DAY',
+    };
+
+    function stub503NumericProbe(
+      endpoint: string,
+      dataTypes: Record<string, string>,
+      probeResponse?: () => Response,
+    ) {
+      const targetProbe = probeUrl(endpoint);
+      const fetchMock = vi.fn((input: Parameters<typeof fetch>[0]) => {
+        if (String(input) === targetProbe) {
+          if (probeResponse) return Promise.resolve(probeResponse());
+          const fields = Object.keys(dataTypes);
+          return Promise.resolve(
+            jsonOk(
+              JSON.stringify({
+                data: [Object.fromEntries(fields.map((f) => [f, 'null']))],
+                meta: {
+                  count: 1,
+                  labels: Object.fromEntries(fields.map((f) => [f, f])),
+                  dataTypes,
+                  dataFormats: {},
+                  'total-count': 8459,
+                  'total-pages': 8459,
+                },
+                links: { self: '', first: null, prev: null, next: null, last: null },
+              }),
+            ),
+          );
+        }
+        return Promise.resolve(htmlPage(503));
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      return fetchMock;
+    }
+
+    it('surfaces CURRENCY mismatch with its type-specific hint on both surfaces in 2 requests', async () => {
+      const fetchMock = stub503NumericProbe(DEBT, DEBT_DATA_TYPES);
+
+      const result = await runToolContract(queryDatasetTool, {
+        endpoint: DEBT,
+        filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }],
+        page_size: 1,
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as ErrorEnvelope;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'invalid_filter',
+          endpoint: DEBT,
+          field: 'tot_pub_debt_out_amt',
+          value: 'abc',
+          expectedType: 'CURRENCY',
+        },
+      });
+      const hint = String(error.data.recovery?.hint);
+      expect(hint).toContain('tot_pub_debt_out_amt');
+      expect(hint).toContain('CURRENCY');
+      expect(hint).not.toContain('one filter at a time');
+      const text = contentText(result.content);
+      expect(text).toContain(error.message);
+      expect(text).toContain(`Recovery: ${hint}`);
+      expect(text).toContain('reason invalid_filter');
+    });
+
+    it('surfaces INTEGER mismatch and bad "in" members with integer-specific hints in 2 requests', async () => {
+      const fetchMock = stub503NumericProbe(DEBT, DEBT_DATA_TYPES);
+
+      const result = await runToolContract(queryDatasetTool, {
+        endpoint: DEBT,
+        filters: [{ field: 'src_line_nbr', operator: 'in', value: ['1', '1.5'] }],
+        page_size: 1,
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const { error } = result.structuredContent as ErrorEnvelope;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'invalid_filter',
+          field: 'src_line_nbr',
+          value: '1.5',
+          expectedType: 'INTEGER',
+        },
+      });
+      const hint = String(error.data.recovery?.hint);
+      expect(hint).toMatch(/integer/i);
+      expect(contentText(result.content)).toContain(`Recovery: ${hint}`);
+    });
+
+    it('keeps a genuine 503 outage retryable as ServiceUnavailable rather than invalid_filter', async () => {
+      vi.useFakeTimers();
+      stub503NumericProbe(DEBT, DEBT_DATA_TYPES, () => htmlPage(503));
+
+      const pending = runToolContract(queryDatasetTool, {
+        endpoint: DEBT,
+        filters: [{ field: 'tot_pub_debt_out_amt', operator: 'gt', value: 'abc' }],
+        page_size: 1,
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      const result = await pending;
+
+      const { error } = result.structuredContent as ErrorEnvelope;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { retryable: true },
+      });
+      expect(error.data.reason).toBeUndefined();
+      expect(contentText(result.content)).toContain('retryable');
+    });
+  });
+
+  describe('DATE filter normalization and validation (#35)', () => {
+    function jsonEnvelopeWithTypes(
+      rows: Record<string, string>[],
+      dataTypes: Record<string, string>,
+      totalCount = rows.length,
+    ): Response {
+      const fields = Object.keys(dataTypes);
+      return jsonOk(
+        JSON.stringify({
+          data: rows,
+          meta: {
+            count: rows.length,
+            labels: Object.fromEntries(fields.map((f) => [f, f])),
+            dataTypes,
+            dataFormats: {},
+            'total-count': totalCount,
+            'total-pages': totalCount === 0 ? 0 : Math.max(1, Math.ceil(totalCount / 100)),
+          },
+          links: { self: '', first: null, prev: null, next: null, last: null },
+        }),
+      );
+    }
+
+    it.each<[string, string, z.input<typeof queryDatasetTool.input>['filters'], string, string]>([
+      [
+        'relative prose date',
+        DEBT,
+        [{ field: 'record_date', operator: 'gte', value: 'yesterday' }],
+        'record_date',
+        'yesterday',
+      ],
+      [
+        'impossible calendar date',
+        DEBT,
+        [{ field: 'record_date', operator: 'eq', value: '2026-02-30' }],
+        'record_date',
+        '2026-02-30',
+      ],
+      [
+        'non-leap Feb 29',
+        DEBT,
+        [{ field: 'record_date', operator: 'eq', value: '2025-02-29' }],
+        'record_date',
+        '2025-02-29',
+      ],
+      [
+        'partial year',
+        DEBT,
+        [{ field: 'record_date', operator: 'gte', value: '2025' }],
+        'record_date',
+        '2025',
+      ],
+      [
+        'partial year-month',
+        DEBT,
+        [{ field: 'record_date', operator: 'lte', value: '2025-07' }],
+        'record_date',
+        '2025-07',
+      ],
+      [
+        'slash format',
+        DEBT,
+        [{ field: 'record_date', operator: 'eq', value: '2026/05/28' }],
+        'record_date',
+        '2026/05/28',
+      ],
+      [
+        'ISO timestamp',
+        DEBT,
+        [{ field: 'record_date', operator: 'gte', value: '2026-05-28T00:00:00Z' }],
+        'record_date',
+        '2026-05-28T00:00:00Z',
+      ],
+      [
+        'invalid member in "in" list',
+        DEBT,
+        [{ field: 'record_date', operator: 'in', value: ['2025-07-03', 'yesterday'] }],
+        'record_date',
+        'yesterday',
+      ],
+      [
+        'non-record_date catalog DATE field',
+        '/v1/accounting/od/rates_of_exchange',
+        [{ field: 'effective_date', operator: 'eq', value: '05/28/2026' }],
+        'effective_date',
+        '05/28/2026',
+      ],
+    ])(
+      'rejects catalog DATE filter %s pre-flight in 0 requests on both surfaces',
+      async (_label, endpoint, filters, field, badValue) => {
+        const fetchMock = vi.fn(() => Promise.resolve(jsonOk(envelopeBody([]))));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const result = await runToolContract(queryDatasetTool, {
+          endpoint,
+          fields: ['tot_pub_debt_out_amt'],
+          filters,
+        });
+
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(result.isError).toBe(true);
+        const { error } = result.structuredContent as ErrorEnvelope;
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_filter', endpoint, field, value: badValue },
+        });
+        expect(error.message).toContain(badValue);
+        expect(error.message).toContain(field);
+        expect(error.message).toContain('YYYY-MM-DD');
+        const hint = String(error.data.recovery?.hint);
+        expect(hint).toContain(field);
+        expect(hint).toContain('YYYY-MM-DD');
+        const text = contentText(result.content);
+        expect(text).toContain(error.message);
+        expect(text).toContain(`Recovery: ${hint}`);
+        expect(text).toContain('reason invalid_filter');
+      },
+    );
+
+    it('normalizes unpadded and trimmed catalog DATE filters (including leap day and "in") in 1 request and records normalized provenance', async () => {
+      const registerDataframe = useBridge('df_QRYDS_00099');
+      const fetchMock = vi.fn((_input: Parameters<typeof fetch>[0]) =>
+        Promise.resolve(
+          jsonEnvelopeWithTypes(
+            [{ record_date: '2024-02-29', tot_pub_debt_out_amt: '34470000000000.00' }],
+            { record_date: 'DATE', tot_pub_debt_out_amt: 'CURRENCY' },
+          ),
+        ),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = await runToolContract(queryDatasetTool, {
+        endpoint: DEBT,
+        filters: [
+          { field: 'record_date', operator: 'lte', value: ' 2026-5-28 ' },
+          { field: 'record_date', operator: 'in', value: ['2024-2-29', '2025-7-3'] },
+        ],
+        canvas_id: 'stage-it',
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
+      const expectedFilter = 'record_date:lte:2026-05-28,record_date:in:(2024-02-29,2025-07-03)';
+      expect(url.searchParams.get('filter')).toBe(expectedFilter);
+      const payload = result.structuredContent as { applied_filters?: string };
+      expect(payload.applied_filters).toBe(expectedFilter);
+      expect(contentText(result.content)).toContain(expectedFilter);
+      expect(registerDataframe).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          queryParams: expect.objectContaining({
+            filters: [
+              { field: 'record_date', operator: 'lte', value: '2026-05-28' },
+              { field: 'record_date', operator: 'in', value: ['2024-02-29', '2025-07-03'] },
+            ],
+          }),
+        }),
+      );
+    });
+
+    it('preserves eq:null on catalog DATE fields and keeps comma refusal before date refusal', async () => {
+      const fetchMock = vi.fn(() =>
+        Promise.resolve(
+          jsonEnvelopeWithTypes([], { record_date: 'DATE', tot_pub_debt_out_amt: 'CURRENCY' }, 0),
+        ),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      // eq:null is allowed on DATE columns
+      const nullResult = await runToolContract(queryDatasetTool, {
+        endpoint: DEBT,
+        filters: [{ field: 'record_date', operator: 'eq', value: 'null' }],
+      });
+      expect(nullResult.isError).toBeFalsy();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect((nullResult.structuredContent as { applied_filters?: string }).applied_filters).toBe(
+        'record_date:eq:null',
+      );
+
+      // Comma inside a DATE value still triggers the exact pre-flight comma refusal (0 requests).
+      fetchMock.mockClear();
+      const commaResult = await runToolContract(queryDatasetTool, {
+        endpoint: DEBT,
+        filters: [{ field: 'record_date', operator: 'eq', value: '2026-05-28,src_line_nbr:eq:1' }],
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(commaResult.isError).toBe(true);
+      const { error } = commaResult.structuredContent as ErrorEnvelope;
+      expect(error.message).toContain('contains a comma');
+      expect(error.data.reason).toBe('invalid_filter');
+    });
+
+    it('rejects an off-catalog DATE filter via meta.dataTypes after 1 request instead of returning silent empty rows', async () => {
+      const fetchMock = vi.fn(() =>
+        Promise.resolve(jsonEnvelopeWithTypes([], { record_date: 'DATE', amount: 'CURRENCY' }, 0)),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = await runToolContract(queryDatasetTool, {
+        endpoint: OFF_CATALOG_ENDPOINT,
+        filters: [{ field: 'record_date', operator: 'gte', value: 'yesterday' }],
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as ErrorEnvelope;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'invalid_filter',
+          endpoint: OFF_CATALOG_ENDPOINT,
+          field: 'record_date',
+          value: 'yesterday',
+        },
+      });
+      expect(error.message).toContain('YYYY-MM-DD');
+      expect(contentText(result.content)).toContain(String(error.data.recovery?.hint));
+    });
+
+    it('re-fetches an off-catalog unpadded DATE filter once (2 requests) and updates applied_filters and staging provenance', async () => {
+      const registerDataframe = useBridge('df_QRYDS_00100');
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          jsonEnvelopeWithTypes([], { record_date: 'DATE', amount: 'CURRENCY' }, 0),
+        )
+        .mockResolvedValueOnce(
+          jsonEnvelopeWithTypes(
+            [{ record_date: '2026-05-28', amount: '123.45' }],
+            { record_date: 'DATE', amount: 'CURRENCY' },
+            1,
+          ),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = await runToolContract(queryDatasetTool, {
+        endpoint: OFF_CATALOG_ENDPOINT,
+        filters: [{ field: 'record_date', operator: 'eq', value: '2026-5-28' }],
+        canvas_id: 'stage-it',
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('filter')).toBe(
+        'record_date:eq:2026-5-28',
+      );
+      expect(new URL(String(fetchMock.mock.calls[1]?.[0])).searchParams.get('filter')).toBe(
+        'record_date:eq:2026-05-28',
+      );
+      const payload = result.structuredContent as {
+        data: Record<string, string>[];
+        applied_filters?: string;
+      };
+      expect(payload.data).toEqual([{ record_date: '2026-05-28', amount: '123.45' }]);
+      expect(payload.applied_filters).toBe('record_date:eq:2026-05-28');
+      expect(contentText(result.content)).toContain('record_date:eq:2026-05-28');
+      expect(registerDataframe).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          queryParams: expect.objectContaining({
+            filters: [{ field: 'record_date', operator: 'eq', value: '2026-05-28' }],
+          }),
+        }),
+      );
+    });
+
+    it('sends only 1 request for an already-normalized off-catalog DATE filter', async () => {
+      const fetchMock = vi.fn(() =>
+        Promise.resolve(
+          jsonEnvelopeWithTypes(
+            [{ record_date: '2026-05-28', amount: '123.45' }],
+            { record_date: 'DATE', amount: 'CURRENCY' },
+            1,
+          ),
+        ),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = await runToolContract(queryDatasetTool, {
+        endpoint: OFF_CATALOG_ENDPOINT,
+        filters: [{ field: 'record_date', operator: 'eq', value: '2026-05-28' }],
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.isError).toBeFalsy();
+    });
+
+    it('handles an unlisted DATE field on a curated-subset catalog endpoint via meta.dataTypes', async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(jsonEnvelopeWithTypes([], { dated_date: 'DATE' }, 0))
+        .mockResolvedValueOnce(
+          jsonEnvelopeWithTypes([{ dated_date: '2026-05-28' }], { dated_date: 'DATE' }, 1),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const result = await runToolContract(queryDatasetTool, {
+        endpoint: '/v1/accounting/od/auctions_query',
+        filters: [{ field: 'dated_date', operator: 'eq', value: '2026-5-28' }],
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect((result.structuredContent as { applied_filters?: string }).applied_filters).toBe(
+        'dated_date:eq:2026-05-28',
+      );
+    });
+
+    it('probes meta.dataTypes when fields omits an off-catalog filtered DATE column, normalizing unpadded dates and rejecting invalid ones', async () => {
+      // Unpadded off-catalog DATE omitted from fields: initial (0 rows, dataTypes only has selected col) -> bare probe -> normalized re-fetch.
+      const unpaddedMock = vi
+        .fn((_input: Parameters<typeof fetch>[0]) =>
+          Promise.resolve(jsonEnvelopeWithTypes([], { debt_outstanding_amt: 'CURRENCY' }, 0)),
+        )
+        .mockResolvedValueOnce(jsonEnvelopeWithTypes([], { debt_outstanding_amt: 'CURRENCY' }, 0))
+        .mockResolvedValueOnce(
+          jsonEnvelopeWithTypes(
+            [{ record_date: '2024-09-30', debt_outstanding_amt: '35464673929171.69' }],
+            { record_date: 'DATE', debt_outstanding_amt: 'CURRENCY' },
+            1,
+          ),
+        )
+        .mockResolvedValueOnce(
+          jsonEnvelopeWithTypes(
+            [{ debt_outstanding_amt: '35464673929171.69' }],
+            { debt_outstanding_amt: 'CURRENCY' },
+            1,
+          ),
+        );
+      vi.stubGlobal('fetch', unpaddedMock);
+
+      const okResult = await runToolContract(queryDatasetTool, {
+        endpoint: OFF_CATALOG_ENDPOINT,
+        fields: ['debt_outstanding_amt'],
+        filters: [{ field: 'record_date', operator: 'eq', value: '2024-9-30' }],
+      });
+
+      expect(unpaddedMock).toHaveBeenCalledTimes(3);
+      expect(okResult.isError).toBeFalsy();
+      expect(
+        (okResult.structuredContent as { data: Record<string, string>[]; applied_filters?: string })
+          .applied_filters,
+      ).toBe('record_date:eq:2024-09-30');
+      expect((okResult.structuredContent as { data: Record<string, string>[] }).data).toEqual([
+        { debt_outstanding_amt: '35464673929171.69' },
+      ]);
+
+      // Invalid off-catalog DATE omitted from fields: initial -> bare probe reveals DATE -> invalid_filter (2 requests).
+      const invalidMock = vi
+        .fn()
+        .mockResolvedValueOnce(jsonEnvelopeWithTypes([], { debt_outstanding_amt: 'CURRENCY' }, 0))
+        .mockResolvedValueOnce(
+          jsonEnvelopeWithTypes(
+            [{ record_date: '2024-09-30', debt_outstanding_amt: '35464673929171.69' }],
+            { record_date: 'DATE', debt_outstanding_amt: 'CURRENCY' },
+            1,
+          ),
+        );
+      vi.stubGlobal('fetch', invalidMock);
+
+      const errResult = await runToolContract(queryDatasetTool, {
+        endpoint: OFF_CATALOG_ENDPOINT,
+        fields: ['debt_outstanding_amt'],
+        filters: [{ field: 'record_date', operator: 'eq', value: '2026-02-30' }],
+      });
+
+      expect(invalidMock).toHaveBeenCalledTimes(2);
+      expect(errResult.isError).toBe(true);
+      expect((errResult.structuredContent as ErrorEnvelope).error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_filter', field: 'record_date', value: '2026-02-30' },
+      });
+
+      // Already-padded valid YYYY-MM-DD off-catalog DATE omitted from fields: 1 request only (no extra probe).
+      const paddedMock = vi.fn(() =>
+        Promise.resolve(
+          jsonEnvelopeWithTypes(
+            [{ debt_outstanding_amt: '35464673929171.69' }],
+            { debt_outstanding_amt: 'CURRENCY' },
+            1,
+          ),
+        ),
+      );
+      vi.stubGlobal('fetch', paddedMock);
+
+      const paddedResult = await runToolContract(queryDatasetTool, {
+        endpoint: OFF_CATALOG_ENDPOINT,
+        fields: ['debt_outstanding_amt'],
+        filters: [{ field: 'record_date', operator: 'eq', value: '2024-09-30' }],
+      });
+      expect(paddedMock).toHaveBeenCalledTimes(1);
+      expect(paddedResult.isError).toBeFalsy();
+    });
   });
 });

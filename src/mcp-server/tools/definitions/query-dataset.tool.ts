@@ -5,13 +5,21 @@
  * @module mcp-server/tools/definitions/query-dataset
  */
 
-import { tool, z } from '@cyanheads/mcp-ts-core';
+import { type Context, type TypedFail, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { codeLiteral, markdownValue, quotedNotice } from '@/mcp-server/tools/markdown-encoding.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 import { DATASETS } from '@/services/fiscal-data/datasets.js';
-import { getFiscalDataService } from '@/services/fiscal-data/fiscal-data-service.js';
-import type { FilterCondition } from '@/services/fiscal-data/types.js';
+import {
+  invalidDateMessage,
+  invalidDateRecovery,
+  normalizeFiscalDate,
+} from '@/services/fiscal-data/date-input.js';
+import {
+  type FiscalDataService,
+  getFiscalDataService,
+} from '@/services/fiscal-data/fiscal-data-service.js';
+import type { FilterCondition, FiscalDataEnvelope } from '@/services/fiscal-data/types.js';
 
 export const queryDatasetTool = tool('treasury_query_dataset', {
   title: 'Query Treasury Fiscal Data Dataset',
@@ -58,7 +66,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A filter value contains a comma, which the API reads as the start of another condition, so the call is refused before any request; or the API rejected a page-1 query with a filter or sort whose every field name exists on the endpoint and whose sort fields are all selected, so the filter or sort expression itself was refused',
+      when: 'A filter value contains a comma, which the API reads as the start of another condition, so the call is refused before any request; a DATE filter value is not a valid YYYY-MM-DD calendar date; a numeric filter value does not match its column type on a 503 response; or the API rejected a page-1 query with a filter or sort whose every field name exists on the endpoint and whose sort fields are all selected, so the filter or sort expression itself was refused',
       recovery:
         'Remove any comma from filter values: the API reads one as the start of another condition (write 1000, not 1,000). If none has one, resend without sort, then with one filter at a time, to find the expression the API refuses.',
     },
@@ -204,13 +212,15 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
      * Whitespace around a name and a missing leading slash have one reading
      * each, and neither survives the request as sent: the API strips no
      * whitespace from a name, and a path without its slash runs into the base
-     * URL. Everything below — the catalog check, the request, the echoed
-     * endpoint, the staged provenance — reads the normalized values. Filter
-     * values pass through as sent.
+     * URL. Unpadded `YYYY-M-D` values on `DATE` fields are normalized to
+     * `YYYY-MM-DD` below; non-date filter values pass through as sent.
+     * Everything downstream — the catalog check, the request, `applied_filters`,
+     * and the staged provenance — reads the normalized values.
      */
+    const budgetStart = Date.now();
     const endpoint = withLeadingSlash(input.endpoint.trim());
     const fields = input.fields?.map((name) => name.trim());
-    const filters: FilterCondition[] | undefined = input.filters?.map((f) => ({
+    let filters: FilterCondition[] | undefined = input.filters?.map((f) => ({
       field: f.field.trim(),
       operator: f.operator,
       value: f.value,
@@ -229,13 +239,26 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     const noticeSegments: string[] = [];
 
     // Soft catalog check — warn but don't block if endpoint isn't in the catalog
-    if (!DATASETS.some((d) => d.endpoint === endpoint)) {
+    const catalogEntry = DATASETS.find((d) => d.endpoint === endpoint);
+    if (!catalogEntry) {
       noticeSegments.push(
         `Endpoint "${endpoint}" was not found in the local catalog. The request was sent to the API anyway; treasury_list_datasets covers the curated set and will not list this endpoint's field names.`,
       );
     }
 
-    const appliedFilters = filters?.length ? svc.buildFilterParam(filters) : undefined;
+    /**
+     * Pre-flight `DATE` normalization and validation for catalogued `DATE`
+     * fields (zero extra upstream requests). Skip when any filter carries a
+     * comma so `fetchPage`'s pre-flight comma refusal still fires first with
+     * its exact message and recovery.
+     */
+    const catalogFieldNames = new Set(catalogEntry?.fields.map((f) => f.name) ?? []);
+    const catalogDateFields = new Set(
+      catalogEntry?.fields.filter((f) => f.type === 'DATE').map((f) => f.name) ?? [],
+    );
+    if (filters?.length && catalogDateFields.size > 0 && !hasCommaInFilterValues(filters)) {
+      filters = validateAndNormalizeDateFilters(ctx, endpoint, filters, catalogDateFields).filters;
+    }
 
     const fetchOpts: Parameters<typeof svc.fetchPage>[2] = {
       pageSize: input.page_size,
@@ -245,70 +268,69 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     if (filters?.length) fetchOpts.filters = filters;
     if (sort) fetchOpts.sort = sort;
 
-    let envelope: Awaited<ReturnType<typeof svc.fetchPage>>;
-    try {
-      envelope = await svc.fetchPage(ctx, endpoint, fetchOpts);
-    } catch (err) {
-      /**
-       * Re-route service-layer classification errors through ctx.fail so
-       * data.reason is typed against the declared contract and the JSON-RPC
-       * error code matches what the contract advertises. Explicit recovery
-       * forwards preserve the server's tested direct-handler contract.
-       */
-      if (!(err instanceof McpError)) throw err;
-      const reason = err.data?.reason;
-      const data = { endpoint };
-      const cause = { cause: err };
-      switch (reason) {
-        case 'invalid_endpoint':
-          throw ctx.fail(
-            'invalid_endpoint',
-            err.message,
-            { ...data, ...ctx.recoveryFor('invalid_endpoint') },
-            cause,
-          );
-        case 'invalid_field':
-          /**
-           * The service's hint wins here alone: the API's legacy 400 names the
-           * unknown field but lists none, so the contract's "names this error
-           * lists" would point at nothing, and that route's hint says where the
-           * names are. The probe route's hint is the contract's own.
-           */
-          throw ctx.fail(
-            'invalid_field',
-            err.message,
-            {
-              ...data,
-              ...(err.data?.recovery
-                ? { recovery: err.data.recovery }
-                : ctx.recoveryFor('invalid_field')),
-            },
-            cause,
-          );
-        case 'invalid_filter':
-          throw ctx.fail(
-            'invalid_filter',
-            err.message,
-            { ...data, ...ctx.recoveryFor('invalid_filter') },
-            cause,
-          );
-        case 'page_out_of_range':
-          throw ctx.fail(
-            'page_out_of_range',
-            err.message,
-            { ...data, ...ctx.recoveryFor('page_out_of_range') },
-            cause,
-          );
-        case 'sort_field_not_selected':
-          throw ctx.fail(
-            'sort_field_not_selected',
-            err.message,
-            { ...data, ...ctx.recoveryFor('sort_field_not_selected') },
-            cause,
-          );
+    let envelope = await fetchPageWithReroute(ctx, svc, endpoint, fetchOpts);
+
+    /**
+     * Fallback for off-catalog endpoints or unlisted fields on curated-subset
+     * catalog endpoints: inspect `envelope.meta.dataTypes` on the 200 answer.
+     * When `fields` is set, Fiscal Data restricts `meta.dataTypes` to selected
+     * columns only — if a non-catalogued filter field is absent from it and
+     * carries a value that is not already a valid normalized `YYYY-MM-DD` (or
+     * `eq:null`), one bare `?page[size]=1` probe reads the full `meta.dataTypes`
+     * map on the same 50 s budget. Invalid `DATE` values fail immediately;
+     * valid unpadded dates re-fetch once with normalized `YYYY-MM-DD` values.
+     */
+    if (filters?.length) {
+      let dataTypes = envelope.meta?.dataTypes;
+      if (fields?.length) {
+        const needsTypeProbe = filters.some(
+          (f) =>
+            !catalogFieldNames.has(f.field) &&
+            (!dataTypes || !Object.hasOwn(dataTypes, f.field)) &&
+            filterMayNeedDateHandling(f),
+        );
+        if (needsTypeProbe) {
+          try {
+            const probe = await svc.fetchPage(ctx, endpoint, { pageSize: 1, budgetStart });
+            if (probe.meta?.dataTypes) {
+              dataTypes = { ...dataTypes, ...probe.meta.dataTypes };
+            }
+          } catch (err) {
+            if (ctx.signal.aborted) throw err;
+          }
+        }
       }
-      throw err;
+      if (dataTypes) {
+        const runtimeDateFields = new Set<string>();
+        for (const f of filters) {
+          if (
+            !catalogDateFields.has(f.field) &&
+            Object.hasOwn(dataTypes, f.field) &&
+            dataTypes[f.field] === 'DATE'
+          ) {
+            runtimeDateFields.add(f.field);
+          }
+        }
+        if (runtimeDateFields.size > 0) {
+          const checked = validateAndNormalizeDateFilters(
+            ctx,
+            endpoint,
+            filters,
+            runtimeDateFields,
+          );
+          if (checked.changed) {
+            filters = checked.filters;
+            fetchOpts.filters = filters;
+            envelope = await fetchPageWithReroute(ctx, svc, endpoint, {
+              ...fetchOpts,
+              budgetStart,
+            });
+          }
+        }
+      }
     }
+
+    const appliedFilters = filters?.length ? svc.buildFilterParam(filters) : undefined;
 
     const totalCount = envelope.meta['total-count'];
     const totalPages = envelope.meta['total-pages'];
@@ -433,4 +455,179 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
 /** The API's form of an endpoint path: one leading slash, which the base URL lacks. */
 function withLeadingSlash(path: string): string {
   return path.startsWith('/') ? path : `/${path}`;
+}
+
+type QueryDatasetReason =
+  | 'invalid_endpoint'
+  | 'invalid_field'
+  | 'invalid_filter'
+  | 'page_out_of_range'
+  | 'sort_field_not_selected';
+
+type QueryDatasetCtx = Context & {
+  fail: TypedFail<QueryDatasetReason>;
+  recoveryFor: (reason: QueryDatasetReason) => { recovery: { hint: string } };
+};
+
+/** Whether any filter value contains a comma (caught pre-flight by `FiscalDataService.fetchPage`). */
+function hasCommaInFilterValues(filters: readonly FilterCondition[]): boolean {
+  return filters.some((f) =>
+    (Array.isArray(f.value) ? f.value : [f.value]).some((v) => v.includes(',')),
+  );
+}
+
+/**
+ * Whether `filter` carries at least one value that would either normalize or
+ * fail if its column turns out to be `DATE`. Already-canonical `YYYY-MM-DD`
+ * values and scalar `eq:null` need no type probe when `fields` omits the column.
+ */
+function filterMayNeedDateHandling(filter: FilterCondition): boolean {
+  if (Array.isArray(filter.value)) {
+    return filter.value.some((raw) => {
+      const parsed = normalizeFiscalDate(raw);
+      return !parsed.ok || parsed.normalized;
+    });
+  }
+  if (filter.operator === 'eq' && filter.value === 'null') return false;
+  const parsed = normalizeFiscalDate(filter.value);
+  return !parsed.ok || parsed.normalized;
+}
+
+/**
+ * Validate and normalize every filter targeting a `DATE` field in `dateFields`.
+ * Preserves literal `"null"` for scalar `operator === 'eq'` and rejects
+ * malformed, partial, or impossible calendar dates as `invalid_filter`.
+ */
+function validateAndNormalizeDateFilters(
+  ctx: QueryDatasetCtx,
+  endpoint: string,
+  filters: readonly FilterCondition[],
+  dateFields: ReadonlySet<string>,
+): { changed: boolean; filters: FilterCondition[] } {
+  const parseOrFail = (field: string, raw: string) => {
+    const parsed = normalizeFiscalDate(raw);
+    if (!parsed.ok) {
+      throw ctx.fail('invalid_filter', invalidDateMessage(field, raw), {
+        endpoint,
+        field,
+        value: raw,
+        recovery: { hint: invalidDateRecovery(field) },
+      });
+    }
+    return parsed;
+  };
+
+  let changed = false;
+  const normalized: FilterCondition[] = filters.map((f) => {
+    if (!dateFields.has(f.field)) return f;
+
+    if (Array.isArray(f.value)) {
+      let arrayChanged = false;
+      const nextValues = f.value.map((raw) => {
+        const parsed = parseOrFail(f.field, raw);
+        if (parsed.normalized) arrayChanged = true;
+        return parsed.value;
+      });
+      if (!arrayChanged) return f;
+      changed = true;
+      return { ...f, value: nextValues };
+    }
+
+    if (f.operator === 'eq' && f.value === 'null') return f;
+    const parsed = parseOrFail(f.field, f.value);
+    if (!parsed.normalized) return f;
+    changed = true;
+    return { ...f, value: parsed.value };
+  });
+
+  return { changed, filters: normalized };
+}
+
+/**
+ * Fetch one page and re-route service-layer classification errors through
+ * `ctx.fail` so `data.reason` and the JSON-RPC error code match the declared
+ * tool contract.
+ */
+async function fetchPageWithReroute(
+  ctx: QueryDatasetCtx,
+  svc: FiscalDataService,
+  endpoint: string,
+  fetchOpts: Parameters<FiscalDataService['fetchPage']>[2],
+): Promise<FiscalDataEnvelope> {
+  try {
+    return await svc.fetchPage(ctx, endpoint, fetchOpts);
+  } catch (err) {
+    if (!(err instanceof McpError)) throw err;
+    const reason = err.data?.reason;
+    const data = { endpoint };
+    const cause = { cause: err };
+    switch (reason) {
+      case 'invalid_endpoint':
+        throw ctx.fail(
+          'invalid_endpoint',
+          err.message,
+          { ...data, ...ctx.recoveryFor('invalid_endpoint') },
+          cause,
+        );
+      case 'invalid_field':
+        /**
+         * The service's hint wins here: the API's legacy 400 names the
+         * unknown field but lists none, so the contract's "names this error
+         * lists" would point at nothing, and that route's hint says where the
+         * names are. The probe route's hint is the contract's own.
+         */
+        throw ctx.fail(
+          'invalid_field',
+          err.message,
+          {
+            ...data,
+            ...(err.data?.recovery
+              ? { recovery: err.data.recovery }
+              : ctx.recoveryFor('invalid_field')),
+          },
+          cause,
+        );
+      case 'invalid_filter': {
+        /**
+         * Numeric type mismatches classified on 503 carry `expectedType` and a
+         * type-specific recovery hint the static contract cannot express, so
+         * their service hint wins; comma refusals and generic 404 filter
+         * refusals keep the contract's hint.
+         */
+        const field = typeof err.data?.field === 'string' ? err.data.field : undefined;
+        const value = typeof err.data?.value === 'string' ? err.data.value : undefined;
+        const expectedType =
+          typeof err.data?.expectedType === 'string' ? err.data.expectedType : undefined;
+        throw ctx.fail(
+          'invalid_filter',
+          err.message,
+          {
+            ...data,
+            ...(field !== undefined && { field }),
+            ...(value !== undefined && { value }),
+            ...(expectedType !== undefined && { expectedType }),
+            ...(expectedType !== undefined && err.data?.recovery
+              ? { recovery: err.data.recovery }
+              : ctx.recoveryFor('invalid_filter')),
+          },
+          cause,
+        );
+      }
+      case 'page_out_of_range':
+        throw ctx.fail(
+          'page_out_of_range',
+          err.message,
+          { ...data, ...ctx.recoveryFor('page_out_of_range') },
+          cause,
+        );
+      case 'sort_field_not_selected':
+        throw ctx.fail(
+          'sort_field_not_selected',
+          err.message,
+          { ...data, ...ctx.recoveryFor('sort_field_not_selected') },
+          cause,
+        );
+    }
+    throw err;
+  }
 }

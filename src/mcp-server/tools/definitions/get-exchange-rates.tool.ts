@@ -10,6 +10,11 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createEndpointFetcher } from '@/mcp-server/tools/endpoint-fetcher.js';
 import { markdownValue, quotedNotice } from '@/mcp-server/tools/markdown-encoding.js';
 import { getCanvasBridge, maybeRegisterDataframe } from '@/services/canvas-bridge/canvas-bridge.js';
+import {
+  invalidDateMessage,
+  invalidDateRecovery,
+  normalizeFiscalDate,
+} from '@/services/fiscal-data/date-input.js';
 import type { FilterCondition } from '@/services/fiscal-data/types.js';
 
 const RATES_ENDPOINT = '/v1/accounting/od/rates_of_exchange';
@@ -110,10 +115,9 @@ export const getExchangeRatesTool = tool('treasury_get_exchange_rates', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A countries entry, start_date, or end_date contains a comma, which the API would read as the start of another filter condition — the call is refused before any request',
+      when: 'A countries entry, start_date, or end_date contains a comma (which the API would read as another filter condition), or start_date/end_date is not a valid calendar date in YYYY-MM-DD format — refused before any request',
       recovery:
         'Send each countries entry as one exact country name, listing several countries as separate entries, and start_date/end_date as plain YYYY-MM-DD dates; no filter value can carry a comma.',
-      thrownBy: 'service',
     },
     {
       reason: 'upstream_schema_changed',
@@ -141,9 +145,9 @@ export const getExchangeRatesTool = tool('treasury_get_exchange_rates', {
       .string()
       .optional()
       .describe(
-        'ISO 8601 start date for mode=series. Rates are published end-of-quarter (March 31, June 30, Sep 30, Dec 31).',
+        'ISO 8601 start date (YYYY-MM-DD) for mode=series. Rates are published end-of-quarter (March 31, June 30, Sep 30, Dec 31).',
       ),
-    end_date: z.string().optional().describe('ISO 8601 end date for mode=series.'),
+    end_date: z.string().optional().describe('ISO 8601 end date (YYYY-MM-DD) for mode=series.'),
     canvas_id: z
       .string()
       .optional()
@@ -224,6 +228,29 @@ export const getExchangeRatesTool = tool('treasury_get_exchange_rates', {
   }),
 
   async handler(input, ctx) {
+    const resolveDate = (
+      raw: string | undefined,
+      param: 'start_date' | 'end_date',
+    ): string | undefined => {
+      if (!raw?.trim()) return undefined;
+      // Let comma-containing values reach the endpoint fetcher's comma refusal unchanged.
+      if (raw.includes(',')) return raw;
+      const parsed = normalizeFiscalDate(raw);
+      if (!parsed.ok) {
+        throw ctx.fail('invalid_filter', invalidDateMessage(param, raw), {
+          endpoint: RATES_ENDPOINT,
+          input: param,
+          value: raw,
+          recovery: { hint: invalidDateRecovery(param) },
+        });
+      }
+      return parsed.value;
+    };
+
+    const startDate =
+      input.mode === 'series' ? resolveDate(input.start_date, 'start_date') : undefined;
+    const endDate = input.mode === 'series' ? resolveDate(input.end_date, 'end_date') : undefined;
+
     /**
      * country carries the countries entries; record_date carries start_date
      * (gte) and end_date (lte). The newest-quarter date is the API's own
@@ -242,7 +269,7 @@ export const getExchangeRatesTool = tool('treasury_get_exchange_rates', {
         'effective_date',
       ],
       inputFor: (field, value) =>
-        field === 'country' ? 'countries' : value === input.start_date ? 'start_date' : 'end_date',
+        field === 'country' ? 'countries' : value === startDate ? 'start_date' : 'end_date',
     });
 
     const filters: FilterCondition[] = [];
@@ -256,11 +283,11 @@ export const getExchangeRatesTool = tool('treasury_get_exchange_rates', {
     }
 
     if (input.mode === 'series') {
-      if (input.start_date?.trim()) {
-        filters.push({ field: 'record_date', operator: 'gte', value: input.start_date });
+      if (startDate) {
+        filters.push({ field: 'record_date', operator: 'gte', value: startDate });
       }
-      if (input.end_date?.trim()) {
-        filters.push({ field: 'record_date', operator: 'lte', value: input.end_date });
+      if (endDate) {
+        filters.push({ field: 'record_date', operator: 'lte', value: endDate });
       }
     } else if (countries.length === 0) {
       /**
@@ -400,8 +427,8 @@ export const getExchangeRatesTool = tool('treasury_get_exchange_rates', {
           queryParams: {
             mode: input.mode,
             countries: input.countries,
-            start_date: input.start_date,
-            end_date: input.end_date,
+            start_date: startDate,
+            end_date: endDate,
           },
           truncated: incomplete,
           ...(incomplete && { maxRows: SERIES_MAX_ROWS }),

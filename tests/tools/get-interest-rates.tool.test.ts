@@ -1571,3 +1571,68 @@ describe('a 200 that no longer lists a field this tool reads, through the real s
     expect(selections).toContain('record_date');
   });
 });
+
+describe('series date normalization and validation (#35)', () => {
+  it('normalizes unpadded and trimmed start_date/end_date in filters and staging provenance', async () => {
+    const fetchPage = useService(makeSeriesEnvelope(SAMPLE_ROWS, 250));
+    const registerDataframe = useBridge('df_RATES_NORM1', 3);
+
+    const result = await runToolContract(getInterestRatesTool, {
+      mode: 'series',
+      start_date: ' 2026-1-31 ',
+      end_date: '2026-4-30',
+      canvas_id: 'rates',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(fetchPage.mock.calls[0]?.[2]).toMatchObject({
+      filters: [
+        { field: 'record_date', operator: 'gte', value: '2026-01-31' },
+        { field: 'record_date', operator: 'lte', value: '2026-04-30' },
+      ],
+    });
+    expect(registerDataframe.mock.calls[0]?.[1]?.queryParams).toMatchObject({
+      mode: 'series',
+      start_date: '2026-01-31',
+      end_date: '2026-04-30',
+    });
+  });
+
+  it.each<[string, string, z.input<typeof getInterestRatesTool.input>]>([
+    ['start_date', 'yesterday', { mode: 'series', start_date: 'yesterday' }],
+    [
+      'end_date',
+      '2026-02-30',
+      { mode: 'series', start_date: '2026-01-31', end_date: '2026-02-30' },
+    ],
+  ])(
+    'rejects invalid %s=%j pre-flight with 0 requests on both surfaces',
+    async (param, raw, input) => {
+      const fetchPage = useService(makeRatesEnvelope(SAMPLE_ROWS));
+
+      const result = await runToolContract(getInterestRatesTool, input);
+
+      expect(fetchPage).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: { code: number; message: string; data: Record<string, unknown> };
+      };
+      const expectedHint = `Pass ${param} as a valid calendar date in YYYY-MM-DD format (e.g. 2026-05-28).`;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: `Invalid date "${raw}" for ${param}: expected a valid calendar date in YYYY-MM-DD format (e.g. 2026-05-28).`,
+        data: {
+          reason: 'invalid_filter',
+          endpoint: RATES_ENDPOINT,
+          input: param,
+          value: raw,
+          recovery: { hint: expectedHint },
+        },
+      });
+      const text = contentText(result.content);
+      expect(text).toContain(error.message);
+      expect(text).toContain(expectedHint);
+    },
+  );
+});

@@ -14,6 +14,11 @@ import {
 } from '@/mcp-server/tools/endpoint-fetcher.js';
 import { markdownValue, quotedNotice } from '@/mcp-server/tools/markdown-encoding.js';
 import { getCanvasBridge, maybeRegisterDataframe } from '@/services/canvas-bridge/canvas-bridge.js';
+import {
+  invalidDateMessage,
+  invalidDateRecovery,
+  normalizeFiscalDate,
+} from '@/services/fiscal-data/date-input.js';
 
 const RATES_ENDPOINT = '/v2/accounting/od/avg_interest_rates';
 
@@ -199,10 +204,9 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'security_type, start_date, or end_date contains a comma, which the API would read as the start of another filter condition — the call is refused before any request',
+      when: 'security_type, start_date, or end_date contains a comma (which the API would read as another filter condition), or start_date/end_date is not a valid calendar date in YYYY-MM-DD format — refused before any request',
       recovery:
         'Send security_type as one exact security_desc name and start_date/end_date as plain YYYY-MM-DD dates; no filter value can carry a comma. Omit security_type to see the names on offer.',
-      thrownBy: 'service',
     },
     {
       reason: 'upstream_schema_changed',
@@ -233,7 +237,7 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
     end_date: z
       .string()
       .optional()
-      .describe('ISO 8601 end date for mode=series. Defaults to today.'),
+      .describe('ISO 8601 end date (YYYY-MM-DD) for mode=series. Defaults to today.'),
     canvas_id: z
       .string()
       .optional()
@@ -281,6 +285,29 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
   async handler(input, ctx) {
     const securityType = input.security_type?.trim() ?? '';
 
+    const resolveDate = (
+      raw: string | undefined,
+      param: 'start_date' | 'end_date',
+    ): string | undefined => {
+      if (!raw?.trim()) return undefined;
+      // Let comma-containing values reach the endpoint fetcher's comma refusal unchanged.
+      if (raw.includes(',')) return raw;
+      const parsed = normalizeFiscalDate(raw);
+      if (!parsed.ok) {
+        throw ctx.fail('invalid_filter', invalidDateMessage(param, raw), {
+          endpoint: RATES_ENDPOINT,
+          input: param,
+          value: raw,
+          recovery: { hint: invalidDateRecovery(param) },
+        });
+      }
+      return parsed.value;
+    };
+
+    const startDate =
+      input.mode === 'series' ? resolveDate(input.start_date, 'start_date') : undefined;
+    const endDate = input.mode === 'series' ? resolveDate(input.end_date, 'end_date') : undefined;
+
     // security_desc carries security_type; record_date carries start_date (gte) and end_date (lte).
     const fetchRates = createEndpointFetcher({
       ctx,
@@ -290,7 +317,7 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
       inputFor: (field, value) =>
         field === 'security_desc'
           ? 'security_type'
-          : value === input.start_date
+          : value === startDate
             ? 'start_date'
             : 'end_date',
     });
@@ -304,16 +331,15 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
       ratesOpts.filters = [{ field: 'security_desc', operator: 'eq', value: securityType }];
     }
 
-    const hasDateRange =
-      input.mode === 'series' && Boolean(input.start_date?.trim() || input.end_date?.trim());
+    const hasDateRange = input.mode === 'series' && Boolean(startDate || endDate);
 
     if (input.mode === 'series') {
       const seriesFilters = ratesOpts.filters ? [...ratesOpts.filters] : [];
-      if (input.start_date?.trim()) {
-        seriesFilters.push({ field: 'record_date', operator: 'gte', value: input.start_date });
+      if (startDate) {
+        seriesFilters.push({ field: 'record_date', operator: 'gte', value: startDate });
       }
-      if (input.end_date?.trim()) {
-        seriesFilters.push({ field: 'record_date', operator: 'lte', value: input.end_date });
+      if (endDate) {
+        seriesFilters.push({ field: 'record_date', operator: 'lte', value: endDate });
       }
       if (seriesFilters.length) ratesOpts.filters = seriesFilters;
     }
@@ -378,8 +404,8 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
           queryParams: {
             mode: input.mode,
             security_type: securityType || undefined,
-            start_date: input.start_date,
-            end_date: input.end_date,
+            start_date: startDate,
+            end_date: endDate,
           },
         })
       : {};
