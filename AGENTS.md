@@ -211,6 +211,7 @@ src/
     fiscal-data/
       fiscal-data-service.ts               # Treasury Fiscal Data API client
       datasets.ts                          # Curated catalog of 17 endpoints
+      date-input.ts                        # Calendar-validated YYYY-MM-DD normalization and Eastern-time helpers
       types.ts                             # FilterCondition, DatasetCategory, etc.
     canvas-bridge/
       canvas-bridge.ts                     # DataCanvas adapter — shared tenant canvas, df_<id> minting, expiry

@@ -291,7 +291,7 @@ errors: [
   {
     reason: 'no_data_for_date',
     code: JsonRpcErrorCode.NotFound,
-    when: 'mode=date was omitted, the requested date is strictly after today (US Eastern), or no debt record exists on or within 7 calendar days before the requested date (records start 1993-04-01)',
+    when: 'date was omitted in mode=date, the requested date is strictly after today (US Eastern), or no debt record exists on or within 7 calendar days before the requested date (records start 1993-04-01)',
     recovery: 'Debt records start 1993-04-01 and are published on federal business days. Pass a date on or before today (US Eastern), or use mode=latest / mode=series.',
   },
   {
@@ -340,7 +340,7 @@ z.object({
   start_date: z.string().optional()
     .describe('ISO 8601 start date for mode=series (YYYY-MM-DD, must be end-of-month for meaningful results).'),
   end_date: z.string().optional()
-    .describe('ISO 8601 end date for mode=series. Defaults to today.'),
+    .describe('ISO 8601 end date (YYYY-MM-DD) for mode=series. Defaults to today.'),
   canvas_id: z.string().optional()
     .describe('Set any non-empty value to stage mode=series results as a DataCanvas table for SQL analysis — the value only requests staging; the server picks the table name. Staging also happens on its own when a series matches more than 200 rows. The assigned name (df_XXXXX_XXXXX) comes back in the output canvas_id; pass it to treasury_dataframe_describe, then treasury_dataframe_query. Requires CANVAS_PROVIDER_TYPE=duckdb.'),
 })
