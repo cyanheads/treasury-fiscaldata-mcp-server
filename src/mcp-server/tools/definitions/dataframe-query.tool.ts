@@ -6,17 +6,25 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { SQL_GATE_REASONS } from '@cyanheads/mcp-ts-core/canvas';
+import { DUCKDB_ERROR_REASONS, SQL_GATE_REASONS } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { markdownValue } from '@/mcp-server/tools/markdown-encoding.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 
 /**
- * Every reason the framework's read-only SQL gate can reject a statement with,
- * taken from the framework rather than restated, so the reroute below cannot
- * drift out of sync with the gate it is translating.
+ * Every framework reason mapped onto this tool's `invalid_sql` contract entry:
+ * the read-only SQL gate's reasons (minus `system_catalog_access`, handled
+ * separately) plus the two DuckDB engine refusals that are malformed or
+ * read-only SQL (`sql_read_only`, `sql_parse_error`). Listed explicitly rather
+ * than spreading `Object.values(DUCKDB_ERROR_REASONS)` so `sql_execution_error`,
+ * unreachable `view_unreadable`, and `DatabaseError` `export_out_of_memory`
+ * never collapse into `invalid_sql`.
  */
-const GATE_REASONS: ReadonlySet<string> = new Set(Object.values(SQL_GATE_REASONS));
+const INVALID_SQL_REASONS: ReadonlySet<string> = new Set([
+  ...Object.values(SQL_GATE_REASONS),
+  DUCKDB_ERROR_REASONS.sqlReadOnly,
+  DUCKDB_ERROR_REASONS.sqlParseError,
+]);
 
 /** A result value as cell text: an object or array as its JSON, null as an empty cell. */
 function cellText(value: unknown): string {
@@ -67,9 +75,23 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
     {
       reason: 'invalid_sql',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'SQL is not a SELECT, contains DDL/DML, or uses disallowed table functions',
+      when: 'SQL is not a SELECT, fails to parse or prepare, references a file path, contains DDL/DML, or uses disallowed table functions',
       recovery:
         'Only SELECT statements are permitted. Reference dataframes by name from treasury_dataframe_describe.',
+    },
+    {
+      reason: 'sql_execution_error',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'SQL prepared as a valid SELECT but failed during execution on staged data (e.g., type conversion on "null" or non-numeric strings, invalid regex or strptime pattern, numeric overflow, or invalid table-function arguments)',
+      recovery:
+        "Use TRY_CAST or NULLIF(..., 'null') when converting VARCHAR columns, fix invalid function arguments, or call treasury_dataframe_describe to inspect staged column types.",
+    },
+    {
+      reason: 'register_as_clash',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'register_as names a dataframe table that already exists on this tenant canvas (matched case-insensitively)',
+      recovery:
+        'Choose an unused register_as table name, or query the existing table instead. Call treasury_dataframe_describe to list live dataframes.',
     },
     {
       reason: 'missing_table',
@@ -203,7 +225,7 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
             ? `Canvas table "${tableName}" is not on the canvas. It expired, was dropped, or was never registered.`
             : 'A canvas table named in this query is not on the canvas. It expired, was dropped, or was never registered.',
           { ...(tableName !== undefined && { tableName }), ...ctx.recoveryFor('missing_table') },
-          { cause: err },
+          { cause: err, ...(tableName ? { literals: [tableName] } : {}) },
         );
       }
       /**
@@ -222,15 +244,51 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
         );
       }
       /**
-       * Collapse every remaining framework gate reason onto invalid_sql, keeping
-       * the specific one as `canvas_reason`. Deriving the set from the framework's
-       * own SQL_GATE_REASONS is what keeps a newly-added reason inside the
-       * contract: a hand-copied list silently drops it back through the rethrow
-       * below, uncontracted and without a recovery hint. That is how the gate's
-       * own `invalid_sql` — a SELECT-shaped statement that fails to prepare —
-       * used to escape.
+       * A prepared SELECT that failed during execution on staged data or a
+       * runtime function argument. DuckDB supplies class-specific hints for
+       * Conversion (`TRY_CAST`), Invalid Input (`TRY_STRPTIME`), Out of Range
+       * (`HUGEINT`), and execution-time Binder (`range`/`generate_series`),
+       * none of which leak internal method names; preserve them when present
+       * and fall back to the contract hint otherwise.
        */
-      if (typeof reason === 'string' && GATE_REASONS.has(reason)) {
+      if (reason === DUCKDB_ERROR_REASONS.sqlExecutionError) {
+        throw ctx.fail(
+          'sql_execution_error',
+          msg,
+          err.data?.recovery !== undefined
+            ? { recovery: err.data.recovery }
+            : { ...ctx.recoveryFor('sql_execution_error') },
+          { cause: err },
+        );
+      }
+      /**
+       * `register_as` collided with an already-staged table (case-insensitive).
+       * Rewrite both the provider's message ("Drop it before reusing the name."
+       * — drop is disabled by default) and its generic hint so the caller gets
+       * actionable guidance naming `treasury_dataframe_describe`, while keeping
+       * `tableName` and `literals` for verbatim copy-back on `content[]`.
+       */
+      if (reason === 'register_as_clash') {
+        const tableName =
+          typeof err.data?.tableName === 'string' ? err.data.tableName : input.register_as;
+        const message = tableName
+          ? `Canvas table "${tableName}" already exists. Choose a different register_as name.`
+          : 'A canvas table with that register_as name already exists. Choose a different register_as name.';
+        throw ctx.fail(
+          'register_as_clash',
+          message,
+          {
+            ...(tableName !== undefined && { tableName }),
+            ...ctx.recoveryFor('register_as_clash'),
+          },
+          { cause: err, ...(tableName ? { literals: [tableName] } : {}) },
+        );
+      }
+      /**
+       * Collapse every remaining framework SQL-gate and read-only/parse engine
+       * reason onto invalid_sql, keeping the specific one as `canvas_reason`.
+       */
+      if (typeof reason === 'string' && INVALID_SQL_REASONS.has(reason)) {
         throw ctx.fail(
           'invalid_sql',
           msg,
@@ -332,11 +390,22 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
       return [{ type: 'text', text: lines.join('\n') }];
     }
 
-    const header = `| ${result.columns.map(markdownValue).join(' | ')} |`;
-    const sep = `| ${result.columns.map(() => '---').join(' | ')} |`;
+    const cols = [...result.columns];
+    const seen = new Set(cols);
+    for (const row of result.rows) {
+      for (const key of Object.keys(row)) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          cols.push(key);
+        }
+      }
+    }
+
+    const header = `| ${cols.map(markdownValue).join(' | ')} |`;
+    const sep = `| ${cols.map(() => '---').join(' | ')} |`;
     lines.push(header, sep);
     for (const row of result.rows) {
-      const cells = result.columns.map((c) => markdownValue(cellText(row[c])));
+      const cells = cols.map((c) => markdownValue(cellText(row[c])));
       lines.push(`| ${cells.join(' | ')} |`);
     }
     return [{ type: 'text', text: lines.join('\n') }];

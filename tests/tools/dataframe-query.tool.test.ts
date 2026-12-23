@@ -4,8 +4,18 @@
  */
 
 import { tmpdir } from 'node:os';
-import { CanvasRegistry, DataCanvas, DuckdbProvider } from '@cyanheads/mcp-ts-core/canvas';
-import { JsonRpcErrorCode, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import {
+  CanvasRegistry,
+  DataCanvas,
+  DUCKDB_ERROR_REASONS,
+  DuckdbProvider,
+} from '@cyanheads/mcp-ts-core/canvas';
+import {
+  databaseError,
+  JsonRpcErrorCode,
+  notFound,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -418,6 +428,303 @@ describe('dataframeQueryTool', () => {
         },
       });
     });
+
+    it('renders the missing table name as a Markdown code span on content[]', async () => {
+      rejectWith(missingTableError());
+
+      const result = await runToolContract(dataframeQueryTool, {
+        sql: 'SELECT * FROM df_ABCDE_FGHIJ',
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          message:
+            'Canvas table "df_ABCDE_FGHIJ" is not on the canvas. It expired, was dropped, or was never registered.',
+          data: {
+            reason: 'missing_table',
+            tableName: 'df_ABCDE_FGHIJ',
+            recovery: { hint: declaredRecovery('missing_table') },
+          },
+        },
+      });
+      expect(contentText(result.content)).toContain('"`df_ABCDE_FGHIJ`"');
+      expect(readParagraphs(contentText(result.content))[0]).toContain(
+        '⟦code_inline:df_ABCDE_FGHIJ⟧',
+      );
+    });
+
+    it.each([
+      [
+        DUCKDB_ERROR_REASONS.sqlReadOnly,
+        'Canvas SQL rejected: "/etc/passwd" names a file, not a staged table.',
+      ],
+      [
+        DUCKDB_ERROR_REASONS.sqlParseError,
+        'Canvas SQL rejected: Failed to extract statements: Parser Error: syntax error at or near "DESCRIBE"',
+      ],
+    ])(
+      'maps DuckDB refusal %s to invalid_sql with canvas_reason, cause, and contract recovery',
+      async (reason, message) => {
+        const original = validationError(message, {
+          reason,
+          recovery: {
+            hint: "Send a read-only SELECT — list tables with this server's dataframe-describe tool.",
+          },
+        });
+        rejectWith(original);
+
+        const ctx = createMockContext({
+          tenantId: 'test-tenant',
+          errors: dataframeQueryTool.errors,
+        });
+        const input = dataframeQueryTool.input.parse({ sql: "SELECT * FROM '/etc/passwd'" });
+        const caught = (await Promise.resolve(dataframeQueryTool.handler(input, ctx)).catch(
+          (err: unknown) => err,
+        )) as {
+          code: number;
+          message: string;
+          cause?: unknown;
+          data: { reason?: string; canvas_reason?: string; recovery?: { hint?: string } };
+        };
+
+        expect(caught.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(caught.message).toBe(message);
+        expect(caught.cause).toBe(original);
+        expect(caught.data).toMatchObject({
+          reason: 'invalid_sql',
+          canvas_reason: reason,
+          recovery: { hint: declaredRecovery('invalid_sql') },
+        });
+
+        const wire = await runToolContract(dataframeQueryTool, {
+          sql: "SELECT * FROM '/etc/passwd'",
+        });
+        expect(wire.isError).toBe(true);
+        expect(wire.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            message,
+            data: {
+              reason: 'invalid_sql',
+              canvas_reason: reason,
+              recovery: { hint: declaredRecovery('invalid_sql') },
+            },
+          },
+        });
+        expect(readParagraphs(contentText(wire.content))).toContain(
+          `Recovery: ${declaredRecovery('invalid_sql')}`,
+        );
+      },
+    );
+
+    it('declares sql_execution_error and applies the contract fallback hint when recovery is absent', async () => {
+      const original = validationError(
+        "Canvas query failed: Conversion Error: Could not convert string 'x' to INT32",
+        { reason: DUCKDB_ERROR_REASONS.sqlExecutionError },
+      );
+      rejectWith(original);
+
+      expect(dataframeQueryTool.errors?.map((entry) => entry.reason)).toContain(
+        'sql_execution_error',
+      );
+      const fallbackHint = declaredRecovery('sql_execution_error');
+      expect(fallbackHint).toBeDefined();
+      expect(fallbackHint).toContain('TRY_CAST');
+      expect(fallbackHint).toContain('treasury_dataframe_describe');
+
+      const ctx = createMockContext({ tenantId: 'test-tenant', errors: dataframeQueryTool.errors });
+      const input = dataframeQueryTool.input.parse({ sql: "SELECT CAST('x' AS INTEGER)" });
+      const caught = (await Promise.resolve(dataframeQueryTool.handler(input, ctx)).catch(
+        (err: unknown) => err,
+      )) as {
+        code: number;
+        cause?: unknown;
+        data: { reason?: string; recovery?: { hint?: string } };
+      };
+      expect(caught.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(caught.cause).toBe(original);
+      expect(caught.data).toMatchObject({
+        reason: 'sql_execution_error',
+        recovery: { hint: fallbackHint },
+      });
+
+      const wire = await runToolContract(dataframeQueryTool, {
+        sql: "SELECT CAST('x' AS INTEGER)",
+      });
+      expect(wire.isError).toBe(true);
+      expect(wire.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'sql_execution_error',
+            recovery: { hint: fallbackHint },
+          },
+        },
+      });
+      expect(readParagraphs(contentText(wire.content))).toContain(`Recovery: ${fallbackHint}`);
+    });
+
+    it('preserves DuckDB class-specific recovery on sql_execution_error and chains cause', async () => {
+      const classHint =
+        'Wrap the cast in TRY_CAST, or filter out the rows the message names before converting them.';
+      const original = validationError(
+        "Canvas query failed: Conversion Error: Could not convert string 'x' to INT32",
+        {
+          reason: DUCKDB_ERROR_REASONS.sqlExecutionError,
+          recovery: { hint: classHint },
+        },
+      );
+      rejectWith(original);
+
+      const ctx = createMockContext({ tenantId: 'test-tenant', errors: dataframeQueryTool.errors });
+      const input = dataframeQueryTool.input.parse({ sql: "SELECT CAST('x' AS INTEGER)" });
+      const caught = (await Promise.resolve(dataframeQueryTool.handler(input, ctx)).catch(
+        (err: unknown) => err,
+      )) as { cause?: unknown; data: { reason?: string; recovery?: { hint?: string } } };
+      expect(caught.cause).toBe(original);
+      expect(caught.data).toMatchObject({
+        reason: 'sql_execution_error',
+        recovery: { hint: classHint },
+      });
+
+      const wire = await runToolContract(dataframeQueryTool, {
+        sql: "SELECT CAST('x' AS INTEGER)",
+      });
+      expect(wire.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'sql_execution_error',
+            recovery: { hint: classHint },
+          },
+        },
+      });
+      expect(readParagraphs(contentText(wire.content))).toContain(`Recovery: ${classHint}`);
+    });
+
+    it('declares register_as_clash, rewrites drop-assuming text, and renders tableName as code span', async () => {
+      const original = validationError(
+        'Canvas table "df_staged" already exists. Drop it before reusing the name.',
+        {
+          reason: 'register_as_clash',
+          tableName: 'df_staged',
+          recovery: {
+            hint: "Use another name — list what is staged with this server's dataframe-describe tool.",
+          },
+        },
+      );
+      rejectWith(original);
+
+      expect(dataframeQueryTool.errors?.map((entry) => entry.reason)).toContain(
+        'register_as_clash',
+      );
+      const hint = declaredRecovery('register_as_clash');
+      expect(hint).toContain('treasury_dataframe_describe');
+      expect(hint?.toLowerCase()).not.toContain('drop');
+
+      const ctx = createMockContext({ tenantId: 'test-tenant', errors: dataframeQueryTool.errors });
+      const input = dataframeQueryTool.input.parse({
+        sql: 'SELECT 1 AS x',
+        register_as: 'df_staged',
+      });
+      const caught = (await Promise.resolve(dataframeQueryTool.handler(input, ctx)).catch(
+        (err: unknown) => err,
+      )) as {
+        code: number;
+        message: string;
+        cause?: unknown;
+        data: { reason?: string; tableName?: string; recovery?: { hint?: string } };
+      };
+      expect(caught.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(caught.cause).toBe(original);
+      expect(caught.message).toContain('df_staged');
+      expect(caught.message.toLowerCase()).not.toContain('drop');
+      expect(caught.data).toMatchObject({
+        reason: 'register_as_clash',
+        tableName: 'df_staged',
+        recovery: { hint },
+      });
+
+      const wire = await runToolContract(dataframeQueryTool, {
+        sql: 'SELECT 1 AS x',
+        register_as: 'df_staged',
+      });
+      expect(wire.isError).toBe(true);
+      expect(wire.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'register_as_clash',
+            tableName: 'df_staged',
+            recovery: { hint },
+          },
+        },
+      });
+      expect(contentText(wire.content)).toContain('"`df_staged`"');
+      expect(readParagraphs(contentText(wire.content))[0]).toContain('⟦code_inline:df_staged⟧');
+      expect(readParagraphs(contentText(wire.content))).toContain(`Recovery: ${hint}`);
+    });
+
+    it('falls back to input.register_as when register_as_clash omits data.tableName', async () => {
+      rejectWith(validationError('Canvas table already exists.', { reason: 'register_as_clash' }));
+
+      const wire = await runToolContract(dataframeQueryTool, {
+        sql: 'SELECT 1 AS x',
+        register_as: 'df_fallback',
+      });
+
+      expect(wire.isError).toBe(true);
+      expect(wire.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'register_as_clash', tableName: 'df_fallback' },
+        },
+      });
+      expect(contentText(wire.content)).toContain('"`df_fallback`"');
+    });
+
+    it('passes export_out_of_memory DatabaseError through untouched', async () => {
+      const original = databaseError('Out of Memory Error: could not allocate block', {
+        reason: DUCKDB_ERROR_REASONS.exportOutOfMemory,
+        format: 'json',
+      });
+      rejectWith(original);
+
+      const ctx = createMockContext({ tenantId: 'test-tenant', errors: dataframeQueryTool.errors });
+      const input = dataframeQueryTool.input.parse({ sql: 'SELECT 1 AS x' });
+      const caught = await Promise.resolve(dataframeQueryTool.handler(input, ctx)).catch(
+        (err: unknown) => err,
+      );
+      expect(caught).toBe(original);
+    });
+
+    it('passes unreasoned DatabaseError infra faults through untouched', async () => {
+      const original = databaseError('IO Error: Permission denied');
+      rejectWith(original);
+
+      const ctx = createMockContext({ tenantId: 'test-tenant', errors: dataframeQueryTool.errors });
+      const input = dataframeQueryTool.input.parse({ sql: 'SELECT 1 AS x' });
+      const caught = await Promise.resolve(dataframeQueryTool.handler(input, ctx)).catch(
+        (err: unknown) => err,
+      );
+      expect(caught).toBe(original);
+    });
+
+    it('does not remap unreachable view_unreadable into invalid_sql', async () => {
+      const original = validationError('Canvas view could not be read: "v" — missing col', {
+        reason: DUCKDB_ERROR_REASONS.viewUnreadable,
+      });
+      rejectWith(original);
+
+      const ctx = createMockContext({ tenantId: 'test-tenant', errors: dataframeQueryTool.errors });
+      const input = dataframeQueryTool.input.parse({ sql: 'SELECT 1 AS x' });
+      const caught = await Promise.resolve(dataframeQueryTool.handler(input, ctx)).catch(
+        (err: unknown) => err,
+      );
+      expect(caught).toBe(original);
+    });
   });
 
   describe('truncation guidance', () => {
@@ -716,7 +1023,7 @@ describe('dataframeQueryTool', () => {
 describe('refusals from a real canvas', () => {
   const opened: DataCanvas[] = [];
 
-  async function useRealBridge(): Promise<void> {
+  async function useRealBridge() {
     const { CanvasBridge } = await vi.importActual<
       typeof import('@/services/canvas-bridge/canvas-bridge.js')
     >('@/services/canvas-bridge/canvas-bridge.js');
@@ -728,7 +1035,38 @@ describe('refusals from a real canvas', () => {
     });
     const canvas = new DataCanvas(provider, new CanvasRegistry(provider));
     opened.push(canvas);
-    vi.mocked(getCanvasBridge).mockReturnValue(new CanvasBridge(canvas));
+    const bridge = new CanvasBridge(canvas);
+    const sharedCtx = createMockContext();
+    const sharedState = sharedCtx.state;
+    /**
+     * Share one ctx.state across seed + runToolContract calls so staged tables
+     * remain reachable on the tenant's live canvas without stubbing any query path.
+     */
+    const bridgeWithSharedState = new Proxy(bridge, {
+      get(target, prop, receiver) {
+        if (prop === 'query') {
+          return (
+            callCtx: Parameters<typeof bridge.query>[0],
+            sql: string,
+            opts?: Parameters<typeof bridge.query>[2],
+          ) =>
+            target.query(
+              new Proxy(callCtx, {
+                get(ctxTarget, ctxProp, ctxReceiver) {
+                  return ctxProp === 'state'
+                    ? sharedState
+                    : Reflect.get(ctxTarget, ctxProp, ctxReceiver);
+                },
+              }),
+              sql,
+              opts,
+            );
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    vi.mocked(getCanvasBridge).mockReturnValue(bridgeWithSharedState);
+    return { bridge, sharedCtx };
   }
 
   afterEach(async () => {
@@ -792,5 +1130,146 @@ describe('refusals from a real canvas', () => {
       },
     });
     expect(contentText(result.content)).toContain(message);
+  });
+
+  it.each([
+    "SELECT * FROM '/etc/passwd'",
+    "SELECT * FROM 'data.csv'",
+    "DESCRIBE '/etc/passwd'",
+    "SHOW '/etc/passwd'",
+    'SELECT * FROM "a/b"',
+  ])(
+    'maps live file reference %s to invalid_sql with sql_read_only and treasury_dataframe_describe hint',
+    async (sql) => {
+      await useRealBridge();
+
+      const result = await runToolContract(dataframeQueryTool, { sql });
+      const hint = declaredRecovery('invalid_sql');
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'invalid_sql',
+            canvas_reason: DUCKDB_ERROR_REASONS.sqlReadOnly,
+            recovery: { hint },
+          },
+        },
+      });
+      expect(hint).toContain('treasury_dataframe_describe');
+      expect(readParagraphs(contentText(result.content))).toContain(`Recovery: ${hint}`);
+    },
+  );
+
+  it.each([
+    ['Conversion (literal)', "SELECT CAST('x' AS INTEGER) AS n", 'TRY_CAST'],
+    ['Invalid Input (regex)', "SELECT regexp_matches('abc', '[') AS m", 'TRY_STRPTIME'],
+    ['Out of Range', 'SELECT 9223372036854775807::BIGINT + 1 AS overflow', 'HUGEINT'],
+    ['execution Binder', 'SELECT * FROM range(0, 10, 0)', 'generate_series'],
+  ])(
+    'declares live %s as sql_execution_error and preserves DuckDB class-specific hint on both surfaces',
+    async (_label, sql, expectedToken) => {
+      await useRealBridge();
+
+      const result = await runToolContract(dataframeQueryTool, { sql });
+      const error = (
+        result.structuredContent as {
+          error?: {
+            code?: number;
+            data?: { reason?: string; recovery?: { hint?: string } };
+          };
+        }
+      ).error;
+
+      expect(result.isError).toBe(true);
+      expect(error?.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error?.data?.reason).toBe('sql_execution_error');
+      const hint = error?.data?.recovery?.hint ?? '';
+      expect(hint).toContain(expectedToken);
+      expect(readParagraphs(contentText(result.content))).toContain(`Recovery: ${hint}`);
+    },
+  );
+
+  it('preserves Conversion TRY_CAST hint when casting a staged VARCHAR column fails', async () => {
+    const { bridge, sharedCtx } = await useRealBridge();
+    await bridge.query(sharedCtx, "SELECT '100.50' AS amt UNION ALL SELECT 'not_a_number' AS amt", {
+      registerAs: 'df_staged',
+    });
+
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: 'SELECT CAST(amt AS DECIMAL(10,2)) AS n FROM df_staged',
+    });
+    const error = (
+      result.structuredContent as {
+        error?: { code?: number; data?: { reason?: string; recovery?: { hint?: string } } };
+      }
+    ).error;
+
+    expect(result.isError).toBe(true);
+    expect(error?.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error?.data?.reason).toBe('sql_execution_error');
+    const hint = error?.data?.recovery?.hint ?? '';
+    expect(hint).toContain('TRY_CAST');
+    expect(readParagraphs(contentText(result.content))).toContain(`Recovery: ${hint}`);
+  });
+
+  it.each(['df_staged', 'DF_STAGED'])(
+    'reports live colliding register_as %s as register_as_clash with code-span literals and no drop advice',
+    async (registerAs) => {
+      const { bridge, sharedCtx } = await useRealBridge();
+      await bridge.query(sharedCtx, "SELECT '100.50' AS amt", { registerAs: 'df_staged' });
+
+      const result = await runToolContract(dataframeQueryTool, {
+        sql: 'SELECT 1 AS x',
+        register_as: registerAs,
+      });
+      const hint = declaredRecovery('register_as_clash');
+      const error = (
+        result.structuredContent as {
+          error?: {
+            code?: number;
+            message?: string;
+            data?: { reason?: string; tableName?: string; recovery?: { hint?: string } };
+          };
+        }
+      ).error;
+
+      expect(result.isError).toBe(true);
+      expect(error?.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error?.data).toMatchObject({
+        reason: 'register_as_clash',
+        tableName: registerAs,
+        recovery: { hint },
+      });
+      expect(error?.message?.toLowerCase()).not.toContain('drop');
+      expect(hint).toContain('treasury_dataframe_describe');
+      expect(hint?.toLowerCase()).not.toContain('drop');
+      expect(contentText(result.content)).toContain(`"\`${registerAs}\`"`);
+      expect(readParagraphs(contentText(result.content))[0]).toContain(
+        `⟦code_inline:${registerAs}⟧`,
+      );
+      expect(readParagraphs(contentText(result.content))).toContain(`Recovery: ${hint}`);
+    },
+  );
+
+  it('renders live missing_table name as a code span on content[]', async () => {
+    await useRealBridge();
+
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: 'SELECT * FROM df_DOES_NOT_EXIST',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'missing_table', tableName: 'df_DOES_NOT_EXIST' },
+      },
+    });
+    expect(contentText(result.content)).toContain('"`df_DOES_NOT_EXIST`"');
+    expect(readParagraphs(contentText(result.content))[0]).toContain(
+      '⟦code_inline:df_DOES_NOT_EXIST⟧',
+    );
   });
 });
