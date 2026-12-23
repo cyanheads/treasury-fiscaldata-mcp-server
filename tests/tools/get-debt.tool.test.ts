@@ -20,6 +20,7 @@ import {
 import {
   contentText,
   HOSTILE_VALUE,
+  readBlockquotes,
   readParagraphs,
   readTables,
 } from '../helpers/markdown-read-back.js';
@@ -1119,5 +1120,392 @@ describe('a 200 that no longer lists a field this tool reads, through the real s
     const paragraphs = readParagraphs(contentText(result.content));
     expect(paragraphs).toContain(`Error: ${error.message}`);
     expect(paragraphs).toContain(`Recovery: ${HINT}`);
+  });
+});
+
+describe('date normalization and validation (#35)', () => {
+  const CAPTURED_2026_05_28 = {
+    record_date: '2026-05-28',
+    tot_pub_debt_out_amt: '39176301795549.40',
+    debt_held_public_amt: '31466045143781.76',
+    intragov_hold_amt: '7710256651767.64',
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-23T17:00:00Z'));
+    vi.mocked(maybeRegisterDataframe).mockReset().mockResolvedValue({});
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each<[string, string, string]>([
+    ['unpadded month', '2026-5-28', '2026-05-28'],
+    ['leading and trailing whitespace', ' 2026-05-28 ', '2026-05-28'],
+    ['unpadded leap day', '2024-2-29', '2024-02-29'],
+  ])('normalizes mode=date input (%s) before querying upstream', async (_label, raw, expected) => {
+    const row = { ...CAPTURED_2026_05_28, record_date: expected };
+    const fetchPage = vi.fn().mockResolvedValue(makeDebtEnvelope([row]));
+    vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+      typeof getFiscalDataService
+    >);
+
+    const result = await runToolContract(getDebtTool, { mode: 'date', date: raw });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    const opts = fetchPage.mock.calls[0]?.[2] as {
+      filters?: { field: string; operator: string; value: string }[];
+    };
+    expect(opts.filters).toContainEqual({
+      field: 'record_date',
+      operator: 'lte',
+      value: expected,
+    });
+    expect(result.structuredContent).toMatchObject({
+      record_date: expected,
+      total_debt: '39176301795549.40',
+    });
+    expect(contentText(result.content)).toContain(expected);
+  });
+
+  it('normalizes start_date and end_date in mode=series filters and staging provenance', async () => {
+    const fetchPage = vi.fn().mockResolvedValue(makeDebtEnvelope([CAPTURED_2026_05_28]));
+    vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+      typeof getFiscalDataService
+    >);
+    vi.mocked(maybeRegisterDataframe).mockResolvedValue({
+      canvasId: 'df_DEBT_NORM1',
+      canvasExpiresAt: '2026-12-24T00:00:00.000Z',
+    });
+
+    const result = await runToolContract(getDebtTool, {
+      mode: 'series',
+      start_date: ' 2026-5-1 ',
+      end_date: '2026-5-28',
+      canvas_id: 'debt',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(fetchPage.mock.calls[0]?.[2]).toMatchObject({
+      filters: [
+        { field: 'record_date', operator: 'gte', value: '2026-05-01' },
+        { field: 'record_date', operator: 'lte', value: '2026-05-28' },
+      ],
+    });
+    expect(vi.mocked(maybeRegisterDataframe).mock.calls[0]?.[3]).toMatchObject({
+      queryParams: {
+        mode: 'series',
+        start_date: '2026-05-01',
+        end_date: '2026-05-28',
+      },
+    });
+  });
+
+  it.each<[string, string, Record<string, unknown>]>([
+    ['date', 'yesterday', { mode: 'date', date: 'yesterday' }],
+    ['date', '2026-02-30', { mode: 'date', date: '2026-02-30' }],
+    ['date', '2025-02-29', { mode: 'date', date: '2025-02-29' }],
+    ['date', '2025-04-31', { mode: 'date', date: '2025-04-31' }],
+    ['date', '2025', { mode: 'date', date: '2025' }],
+    ['date', '2025-07', { mode: 'date', date: '2025-07' }],
+    ['date', '2026/05/28', { mode: 'date', date: '2026/05/28' }],
+    ['date', '05/28/2026', { mode: 'date', date: '05/28/2026' }],
+    ['date', '2026-05-28T00:00:00Z', { mode: 'date', date: '2026-05-28T00:00:00Z' }],
+    ['start_date', 'yesterday', { mode: 'series', start_date: 'yesterday' }],
+    [
+      'end_date',
+      '2026-02-30',
+      { mode: 'series', start_date: '2026-01-02', end_date: '2026-02-30' },
+    ],
+  ])(
+    'rejects invalid %s=%j pre-flight with 0 requests on both surfaces',
+    async (param, raw, input) => {
+      const fetchPage = vi.fn();
+      vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+        typeof getFiscalDataService
+      >);
+
+      const result = await runToolContract(getDebtTool, input);
+
+      expect(fetchPage).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: { code: number; message: string; data: Record<string, unknown> };
+      };
+      const expectedHint = `Pass ${param} as a valid calendar date in YYYY-MM-DD format (e.g. 2026-05-28).`;
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: `Invalid date "${raw}" for ${param}: expected a valid calendar date in YYYY-MM-DD format (e.g. 2026-05-28).`,
+        data: {
+          reason: 'invalid_filter',
+          endpoint: DEBT_ENDPOINT,
+          input: param,
+          value: raw,
+          recovery: { hint: expectedHint },
+        },
+      });
+      const text = contentText(result.content);
+      expect(text).toContain(error.message);
+      expect(text).toContain(expectedHint);
+    },
+  );
+
+  it('routes a future-looking comma-containing date to the comma refusal rather than future-date guard', async () => {
+    const { FiscalDataService } = await vi.importActual<
+      typeof import('@/services/fiscal-data/fiscal-data-service.js')
+    >('@/services/fiscal-data/fiscal-data-service.js');
+    vi.mocked(getFiscalDataService).mockReturnValue(new FiscalDataService());
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const result = await runToolContract(getDebtTool, {
+        mode: 'date',
+        date: '2027-01-01,x:eq:1',
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'invalid_filter',
+            input: 'date',
+            value: '2027-01-01,x:eq:1',
+          },
+        },
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('mode=date non-business-day fallback and future-date guard (#38)', () => {
+  const ROW_2025_07_03 = {
+    record_date: '2025-07-03',
+    tot_pub_debt_out_amt: '36215869297299.75',
+    debt_held_public_amt: '29030139887675.69',
+    intragov_hold_amt: '7185729409624.06',
+  };
+  const ROW_2025_05_23 = {
+    record_date: '2025-05-23',
+    tot_pub_debt_out_amt: '36214000000000.00',
+    debt_held_public_amt: '28900000000000.00',
+    intragov_hold_amt: '7314000000000.00',
+  };
+  const ROW_2026_12_21 = {
+    record_date: '2026-12-21',
+    tot_pub_debt_out_amt: '40866811799353.39',
+    debt_held_public_amt: '33078249092256.75',
+    intragov_hold_amt: '7788562707096.64',
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // 2026-12-23 12:00 EST (US Eastern)
+    vi.setSystemTime(new Date('2026-12-23T17:00:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('answers an exact business day in 1 request with no fallback notice', async () => {
+    const fetchPage = vi.fn().mockResolvedValue(makeDebtEnvelope([ROW_2025_07_03], 8092));
+    vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+      typeof getFiscalDataService
+    >);
+
+    const result = await runToolContract(getDebtTool, { mode: 'date', date: '2025-07-03' });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(fetchPage.mock.calls[0]?.[2]).toMatchObject({
+      fields: DEBT_FIELDS,
+      filters: [
+        { field: 'record_date', operator: 'gte', value: '2025-06-26' },
+        { field: 'record_date', operator: 'lte', value: '2025-07-03' },
+      ],
+      sort: '-record_date',
+      pageSize: 1,
+    });
+    expect(result.structuredContent).toEqual({
+      record_date: '2025-07-03',
+      total_debt: '36215869297299.75',
+      debt_held_public: '29030139887675.69',
+      intragovernmental_holdings: '7185729409624.06',
+    });
+    expect(readBlockquotes(contentText(result.content))).toEqual([]);
+  });
+
+  it.each<[string, string, string, string, typeof ROW_2025_07_03]>([
+    ['Independence Day holiday', '2025-07-04', '2025-06-27', '2025-07-04', ROW_2025_07_03],
+    ['Sunday weekend', '2025-07-06', '2025-06-29', '2025-07-06', ROW_2025_07_03],
+    ['3-day Memorial Day weekend', '2025-05-26', '2025-05-19', '2025-05-26', ROW_2025_05_23],
+    ['unpadded holiday (#35 + #38)', '2025-7-4', '2025-06-27', '2025-07-04', ROW_2025_07_03],
+    ['exact 7-day lookback boundary', '2025-07-10', '2025-07-03', '2025-07-10', ROW_2025_07_03],
+  ])(
+    'falls back to prior record in 1 request with notice on both surfaces for %s',
+    async (_label, rawDate, expectedGte, normalizedDate, row) => {
+      const fetchPage = vi.fn().mockResolvedValue(makeDebtEnvelope([row], 8092));
+      vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+        typeof getFiscalDataService
+      >);
+
+      const result = await runToolContract(getDebtTool, { mode: 'date', date: rawDate });
+
+      expect(result.isError).toBeFalsy();
+      expect(fetchPage).toHaveBeenCalledTimes(1);
+      expect(fetchPage.mock.calls[0]?.[2]).toMatchObject({
+        filters: [
+          { field: 'record_date', operator: 'gte', value: expectedGte },
+          { field: 'record_date', operator: 'lte', value: normalizedDate },
+        ],
+        sort: '-record_date',
+        pageSize: 1,
+      });
+
+      const expectedNotice = `No debt record exists for ${normalizedDate}; returning the most recent prior record from ${row.record_date}.`;
+      expect(result.structuredContent).toEqual({
+        record_date: row.record_date,
+        total_debt: row.tot_pub_debt_out_amt,
+        debt_held_public: row.debt_held_public_amt,
+        intragovernmental_holdings: row.intragov_hold_amt,
+        notice: expectedNotice,
+      });
+      const text = contentText(result.content);
+      expect(text).toContain(row.record_date);
+      expect(text).toContain(row.tot_pub_debt_out_amt);
+      expect(readBlockquotes(text)).toEqual([expectedNotice]);
+    },
+  );
+
+  it('fails no_data_for_date in 1 request when an 8-day gap leaves the 7-day window empty', async () => {
+    const fetchPage = vi.fn().mockResolvedValue(makeDebtEnvelope([], 0));
+    vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+      typeof getFiscalDataService
+    >);
+
+    const result = await runToolContract(getDebtTool, { mode: 'date', date: '2025-07-11' });
+
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(fetchPage.mock.calls[0]?.[2]).toMatchObject({
+      filters: [
+        { field: 'record_date', operator: 'gte', value: '2025-07-04' },
+        { field: 'record_date', operator: 'lte', value: '2025-07-11' },
+      ],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'no_data_for_date', date: '2025-07-11' },
+      },
+    });
+    expect(contentText(result.content)).toContain('2025-07-11');
+  });
+
+  it('succeeds on 1993-04-01 and fails on 1993-03-31 in 1 request', async () => {
+    const fetchPage = vi
+      .fn()
+      .mockResolvedValueOnce(makeDebtEnvelope([FIRST_RECORD], 1))
+      .mockResolvedValueOnce(makeDebtEnvelope([], 0));
+    vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+      typeof getFiscalDataService
+    >);
+
+    const ok = await runToolContract(getDebtTool, { mode: 'date', date: '1993-04-01' });
+    expect(ok.isError).toBeFalsy();
+    expect(ok.structuredContent).toEqual({
+      record_date: '1993-04-01',
+      total_debt: '4225873987843.44',
+      debt_held_public: 'null',
+      intragovernmental_holdings: 'null',
+    });
+
+    const before = await runToolContract(getDebtTool, { mode: 'date', date: '1993-03-31' });
+    expect(before.isError).toBe(true);
+    expect(before.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'no_data_for_date', date: '1993-03-31' },
+      },
+    });
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+  });
+
+  it.each<[string, string]>([
+    ['near-future +1d', '2026-12-24'],
+    ['near-future +4d (within 7d of 2026-12-21)', '2026-12-27'],
+    ['far-future', '2099-01-01'],
+  ])(
+    'rejects %s (%s) as no_data_for_date with 0 requests and mode=latest recovery on both surfaces',
+    async (_label, futureDate) => {
+      const fetchPage = vi.fn();
+      vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+        typeof getFiscalDataService
+      >);
+
+      const result = await runToolContract(getDebtTool, { mode: 'date', date: futureDate });
+
+      expect(fetchPage).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: {
+          code: number;
+          message: string;
+          data: { reason: string; date: string; recovery?: { hint?: string } };
+        };
+      };
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.data.reason).toBe('no_data_for_date');
+      expect(error.data.date).toBe(futureDate);
+      expect(error.message).toContain(futureDate);
+      expect(error.data.recovery?.hint).toContain('mode=latest');
+      const text = contentText(result.content);
+      expect(text).toContain(futureDate);
+      expect(text).toContain('mode=latest');
+    },
+  );
+
+  it('uses US Eastern date for the future boundary (UTC already next day, ET still Dec 23)', async () => {
+    // 2026-12-24 02:00 UTC is 2026-12-23 21:00 EST
+    vi.setSystemTime(new Date('2026-12-24T02:00:00Z'));
+    const fetchPage = vi.fn().mockResolvedValue(makeDebtEnvelope([ROW_2026_12_21], 8459));
+    vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+      typeof getFiscalDataService
+    >);
+
+    const tomorrowEt = await runToolContract(getDebtTool, { mode: 'date', date: '2026-12-24' });
+    expect(tomorrowEt.isError).toBe(true);
+    expect(fetchPage).not.toHaveBeenCalled();
+
+    const todayEt = await runToolContract(getDebtTool, { mode: 'date', date: '2026-12-23' });
+    expect(todayEt.isError).toBeFalsy();
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    const notice = (todayEt.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toBe(
+      'No debt record exists for 2026-12-23; returning the most recent prior record from 2026-12-21.',
+    );
+    expect(notice).not.toMatch(/weekend|holiday/i);
+  });
+
+  it('escapes hostile upstream record_date in the fallback notice blockquote', async () => {
+    const hostileRow = { ...ROW_2025_07_03, record_date: HOSTILE_VALUE };
+    vi.mocked(getFiscalDataService).mockReturnValue({
+      fetchPage: vi.fn().mockResolvedValue(makeDebtEnvelope([hostileRow], 1)),
+    } as unknown as ReturnType<typeof getFiscalDataService>);
+
+    const result = await runToolContract(getDebtTool, { mode: 'date', date: '2025-07-04' });
+
+    expect(result.isError).toBeFalsy();
+    const expectedNotice = `No debt record exists for 2025-07-04; returning the most recent prior record from ${HOSTILE_VALUE}.`;
+    expect((result.structuredContent as { notice?: string }).notice).toBe(expectedNotice);
+    expect(readBlockquotes(contentText(result.content))).toEqual([expectedNotice]);
   });
 });

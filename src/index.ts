@@ -40,7 +40,7 @@ Workflow: treasury_list_datasets to discover endpoint paths and field names for 
 For large time-series pulls, pass canvas_id to stage the rows as a df_<id> table — read its column schema with treasury_dataframe_describe, then SQL it via treasury_dataframe_query.
 All API values are strings — including numeric and date fields. Null values appear as the string "null".
 Exchange rates are official Treasury reporting rates (foreign currency units per 1 USD), not market rates.
-Debt records are business-days only since 1993-04-01. Interest rate records are end-of-month.`;
+Debt records are published on business days since 1993-04-01 (treasury_get_debt mode="date" falls back to the most recent prior record within 7 days). Interest rate records are end-of-month.`;
 
 await createApp({
   name: 'treasury-fiscaldata-mcp-server',
@@ -68,6 +68,7 @@ await createApp({
    * refusing a stateless start would strand a posture this server serves fine.
    */
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   setup(core) {
     getServerConfig();
     initFiscalDataService();
