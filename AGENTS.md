@@ -2,9 +2,9 @@
 
 **Server:** @cyanheads/treasury-fiscaldata-mcp-server
 **Version:** 0.5.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0 (declare `@modelcontextprotocol/client` explicitly for client-side test code)
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0 (declare `@modelcontextprotocol/client` explicitly for client-side test code)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -13,25 +13,27 @@
 
 ## Server Overview
 
-**Tools (8; drop disabled by default):**
+**Tools (9, including opt-in drop)**
 
 | Tool | Purpose |
 |:-----|:--------|
-| `treasury_list_datasets` | Browse curated catalog of 17 Treasury Fiscal Data endpoints |
-| `treasury_query_dataset` | Query any endpoint by path, fields, filters, sort, page — with optional DataCanvas spill |
+| `treasury_list_datasets` | Search the bundled Fiscal Data directory and page through results, including fields on pages of ten or fewer |
+| `treasury_query_dataset` | Query a Fiscal Data path, optionally staging up to five pages as one table |
 | `treasury_get_debt` | National debt (Debt to the Penny) — latest, specific date, or date-range series |
 | `treasury_get_interest_rates` | Average Treasury interest rates by security type (monthly) |
-| `treasury_get_exchange_rates` | Official statutory exchange rates for ~165 countries (quarterly) |
+| `treasury_get_exchange_rates` | Quarterly reporting rates, including amendments through an effective date |
+| `treasury_get_yield_curve` | Daily nominal and real par yields from Treasury’s XML feeds |
 | `treasury_dataframe_describe` | List DataCanvas dataframes with schema, row count, and TTL |
 | `treasury_dataframe_query` | Run single-statement SELECT against DataCanvas dataframes via DuckDB |
 | `treasury_dataframe_drop` | Delete a staged table and provenance; opt in with `TREASURY_DATAFRAME_DROP_ENABLED=true` |
 
 **Services:**
 
-- `fiscal-data` — Treasury Fiscal Data API client with embedded endpoint catalog
+- `fiscal-data` — Fiscal Data API client, generated directory and curated summaries
+- `yield-curve` — monthly and annual Treasury par yield XML feeds
 - `canvas-bridge` — Adapter over framework DataCanvas: one shared canvas per tenant (`acquireShared`, provenance purged when it is replaced), `df_<id>` minting, fixed per-table expiry, `register_as` catalog-name refusal
 
-**DataCanvas:** on by default (`CANVAS_PROVIDER_TYPE=duckdb`; `none` disables it). All Treasury columns are VARCHAR — CAST to DECIMAL or DATE for arithmetic.
+**DataCanvas** defaults to `duckdb`. Set `CANVAS_PROVIDER_TYPE=none` to disable it. Treasury source columns are VARCHAR. Cast before arithmetic, numeric comparisons, `ORDER BY`, `MIN` and `MAX`. A table created with `register_as` keeps its SQL types.
 
 **Dataframe deletion:** the drop definition is always present in the manifest. `disabledTool()` keeps it off `tools/list` unless `TREASURY_DATAFRAME_DROP_ENABLED=true`, with an enable hint on the HTTP landing page. The bridge drops only the named table on the tenant's shared canvas and clears its provenance. No `ctx.requestInput` flow is needed for this opt-in local-data capability.
 
@@ -204,26 +206,31 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 
 ```text
 src/
-  index.ts                                  # createApp() entry point — 8 tool definitions, inits services
+  index.ts                                  # createApp() entry point — 9 tool definitions, inits services
   config/
     server-config.ts                        # CANVAS_TTL_MS + TREASURY_DATAFRAME_DROP_ENABLED
   services/
     fiscal-data/
       fiscal-data-service.ts               # Treasury Fiscal Data API client
-      datasets.ts                          # Curated catalog of 17 endpoints
+      catalog.json                         # Generated from Treasury’s dataset directory
+      datasets.ts                          # Categories, coverage notes and field lookup
       date-input.ts                        # Calendar-validated YYYY-MM-DD normalization and Eastern-time helpers
       types.ts                             # FilterCondition, DatasetCategory, etc.
+    yield-curve/
+      yield-curve-service.ts               # Daily nominal and real Treasury curves
     canvas-bridge/
       canvas-bridge.ts                     # DataCanvas adapter — shared tenant canvas, df_<id> minting, expiry
   mcp-server/
     tools/markdown-encoding.ts            # Cell, code-span, and notice encoders for content[] Markdown
-    tools/endpoint-fetcher.ts             # Per-call request function for the three convenience tools
+    tools/endpoint-fetcher.ts             # Request budget and field checks for debt, average rates and exchange rates
+    tools/date-mode.ts                    # Shared date, range and staging rules
     tools/definitions/
       list-datasets.tool.ts               # treasury_list_datasets
       query-dataset.tool.ts               # treasury_query_dataset
       get-debt.tool.ts                    # treasury_get_debt
       get-interest-rates.tool.ts          # treasury_get_interest_rates
       get-exchange-rates.tool.ts          # treasury_get_exchange_rates
+      get-yield-curve.tool.ts             # treasury_get_yield_curve
       dataframe-describe.tool.ts          # treasury_dataframe_describe
       dataframe-query.tool.ts             # treasury_dataframe_query
       dataframe-drop.tool.ts              # treasury_dataframe_drop (opt-in)
@@ -307,8 +314,9 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
 | `bun run lint:deps` | Knip checks unused and missing dependencies across source, scripts, and tests |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity and description parity, `.mcpbignore` coverage, plugin manifests, and the published `skills/` tree (run by devcheck) |
-| `bun run verify:catalog` | Probe every `datasets.ts` entry against the live Fiscal Data API — fails on a path that does not answer or a field the endpoint does not have. Needs the network, so it is not in `devcheck` or the test suite; run it after touching the catalog and before a release |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity and description parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, and one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
+| `bun run generate:catalog` | Refresh the snapshot from Treasury’s dataset directory. Review category coverage and historical overrides before committing. |
+| `bun run verify:catalog` | Probe live endpoints, fields and publication freshness after catalog edits and before release. This network check runs separately from `devcheck` and the test suite. |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -393,7 +401,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

@@ -4,7 +4,7 @@ Replace every `df_PAGE_*` or `df_SOURCE` placeholder below with an existing name
 
 ## Preserve missing amounts
 
-Treasury source values are strings. Convert the literal `null` to SQL NULL before a numeric cast; choose decimal precision and scale for the measure. Do not substitute zero for missing data. Report the number of missing observations when it affects the conclusion.
+Treasury stages source columns as text. Cast before arithmetic, numeric comparisons, `ORDER BY`, `MIN` or `MAX`. Text sorting puts `11` before `2`. Choose precision and scale for the measure and turn the string `'null'` into SQL NULL. If using `TRY_CAST`, check for nonmissing inputs that failed conversion before relying on the aggregate.
 
 ```sql
 SELECT
@@ -16,7 +16,7 @@ ORDER BY observation_date
 
 ## Combine disjoint pages before aggregating
 
-Each generic dataset staging call stores one page in a new table. Confirm that these tables describe different pages of the same selection before using `UNION ALL`. Retain identifying columns in each page's projection. `UNION` can silently discard distinct source rows that happen to have identical projected values.
+Each generic staging call creates a new table containing one to five consecutive pages. Confirm the page ranges are disjoint and use the same selection and sort before using `UNION ALL`. Retain identifying columns in each projection. `UNION` can silently discard distinct records with identical projected values.
 
 ```sql
 WITH observations AS (

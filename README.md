@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/treasury-fiscaldata-mcp-server</h1>
   <p><b>Query US Treasury national debt, interest rates, exchange rates, and fiscal datasets via MCP.</b>
-  <div>8 Tools · dataframe drop is opt-in</div>
+  <div>9 Tools · dataframe drop is opt-in</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.5.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/treasury-fiscaldata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/treasury-fiscaldata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/treasury-fiscaldata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.5.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/treasury-fiscaldata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/treasury-fiscaldata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/treasury-fiscaldata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,17 +29,18 @@
 
 ## Overview
 
-US Treasury Fiscal Data: the national debt, interest rates, exchange rates, and other federal fiscal datasets. Pull the headline numbers in one call, query any Fiscal Data endpoint directly, and run SQL over large pulls.
+Query US Treasury Fiscal Data and Treasury’s daily par yield curves. Pull headline numbers in one call, search the bundled directory, query an endpoint directly or run SQL over staged data.
 
 ### Tools
 
 | Tool | Description |
 |:-----|:------------|
-| `treasury_list_datasets` | Browse the curated catalog of 17 Treasury Fiscal Data endpoints with field names, descriptions, and update cadence |
-| `treasury_query_dataset` | Query any Treasury Fiscal Data endpoint by path, field list, filters, sort, and page — with optional DataCanvas spill |
+| `treasury_list_datasets` | Search Treasury’s directory by subject, endpoint or field and retrieve field names, types and publication schedules |
+| `treasury_query_dataset` | Query an endpoint by path, fields, filters, sort and page. Optionally stage consecutive pages for SQL |
 | `treasury_get_debt` | Fetch national debt (Debt to the Penny) — latest record, specific date, or date-range series with optional DataCanvas spill |
 | `treasury_get_interest_rates` | Average interest rates Treasury pays on outstanding securities by type — marketable issues, non-marketable series, and aggregate totals |
-| `treasury_get_exchange_rates` | Official Treasury statutory exchange rates for ~165 countries, published quarterly |
+| `treasury_get_yield_curve` | Daily nominal or real Treasury par yields by maturity |
+| `treasury_get_exchange_rates` | Quarterly reporting rates and amendments, including rates as of a specified effective date |
 | `treasury_dataframe_describe` | List DataCanvas dataframes materialized by the treasury_* tools with schema, row count, and TTL |
 | `treasury_dataframe_query` | Run a single-statement SELECT against DataCanvas dataframes using standard DuckDB SQL |
 | `treasury_dataframe_drop` | Delete a staged dataframe and its provenance (disabled unless `TREASURY_DATAFRAME_DROP_ENABLED=true`) |
@@ -49,15 +50,17 @@ US Treasury Fiscal Data: the national debt, interest rates, exchange rates, and 
 ### `treasury_list_datasets` <sub>tool</sub>
 
 - Filter by category (`debt`, `interest_rates`, `exchange_rates`, `revenue_spending`, `savings_bonds`, `securities`, `other`) or keyword search.
-- Returns endpoint paths, fields, types, and update cadence from a bundled catalog, with no network call.
+- Search words can appear in any order across names, descriptions, paths and fields. The bundled directory requires no network call. Superseded paths point to replacements.
+- `limit` defaults to 25 and `offset` starts at 0. Follow `next_offset` while present. Each result gives a path, cadence and `field_count`. Pages with at most ten entries include the field names, labels and types.
 
 ---
 
 ### `treasury_query_dataset` <sub>tool</sub>
 
-- Query an endpoint with `{ field, operator, value }` filters (`eq`, `gt`, `gte`, `lt`, `lte`, `in`), sort, and pagination: `page_size` 1–10000 (default 100), `page_number` starts at 1.
-- Returns rows, field labels, `total_count`, and `total_pages`; a `fields` selection returns distinct rows, and the counts count those. Error reasons are `invalid_endpoint`, `invalid_field`, `invalid_filter`, `sort_field_not_selected`, and `page_out_of_range`.
-- Pass `canvas_id` to stage the page for SQL analysis; the returned `canvas_id` is the assigned table name.
+- Supply `endpoint` or its alias `path`, including for unlisted endpoints. A full Treasury Fiscal Data API URL works without a query string or fragment. Pass query options separately.
+- Use `{ field, operator, value }` filters with `eq`, `gt`, `gte`, `lt`, `lte` or `in`. A multi-value `eq` becomes `in`. Ordered comparisons take one value. Text matches exactly. Treasury drops a parenthesis that starts or ends an `in` member, so query such a value on its own with `eq`.
+- `fields` accepts a list or comma-separated names. A projection returns distinct combinations, and on the Daily and Monthly Treasury Statements Treasury adds up the amounts of the records it merges. Include the identifying columns with any amount. The response includes field labels, `total_count` and `total_pages`. A bad path, field, filter, unselected sort field or page gives `invalid_endpoint`, `invalid_field`, `invalid_filter`, `sort_field_not_selected` or `page_out_of_range`.
+- `page_number` starts at 1. `page_size` defaults to 100 and goes up to 10,000. Set `canvas_id` to request staging and `page_count` to fetch up to five consecutive pages into one table. One page returns all rows by default. Multiple pages default to a 20-row preview. With staging, set `preview: 0` to omit inline rows. Use the returned `canvas_id` for SQL. A preview or multiple pages require a usable canvas (`staging_required`). If registration fails, the tool reports `staging_failed` instead of returning an unreachable preview.
 
 ---
 
@@ -65,46 +68,54 @@ US Treasury Fiscal Data: the national debt, interest rates, exchange rates, and 
 
 - `mode=latest` returns the newest business-day record; `mode=date` accepts a YYYY-MM-DD date and falls back to the most recent prior record within 7 days on weekends, holidays, or unpublished days (with a notice); `mode=series` accepts a date range. Coverage begins 1993-04-01.
 - Returns debt totals and a 20-row series preview; compare `retrieved_records` with `total_records`. Dates strictly after today (US Eastern) or with no record in the 7-day window return `no_data_for_date`.
-- Series staging starts above 500 rows or on request via `canvas_id`; paging stops at 50,000 rows.
+- The public and intragovernmental split first appears on 1997-09-30 and has gaps through 2005-03-30. Series staging starts above 500 rows or on request via `canvas_id`. Paging stops at 50,000 rows.
 
 ---
 
 ### `treasury_get_interest_rates` <sub>tool</sub>
 
-- `mode=latest` returns the newest month's rates, optionally filtered by `security_type`; `mode=series` accepts a date range.
-- Rates are percentages, with available security types disclosed when a filter matches nothing; the series preview holds at most 20 rows.
+- Monthly averages on outstanding debt, in percent. `mode=latest` returns the newest matching month. A series previews up to 20 rows.
+- `security_type` accepts published descriptions, abbreviations such as `TIPS` and `FRN`, and categories such as `Marketable`. Exact spellings take precedence. An ambiguous name needs clarification.
 - Series staging starts above 200 rows or on request via `canvas_id`.
+
+---
+
+### `treasury_get_yield_curve` <sub>tool</sub>
+
+- Get [daily Treasury par yields](https://home.treasury.gov/treasury-daily-interest-rate-xml-feed) from closing market bid prices. `curve` selects nominal (default, since 1990) or real TIPS yields (since 2003). Values are percentages. `"null"` marks an unpublished maturity and `"0.00"` is a reported zero.
+- Use `latest`, `date` (up to seven days of lookback) or `series`. The newest 20 days appear inline. A series stages above 500 rows or on request via `canvas_id`.
 
 ---
 
 ### `treasury_get_exchange_rates` <sub>tool</sub>
 
-- Quarterly official reporting rates in foreign currency units per 1 USD. Filter `countries` by exact name; `mode=latest` returns one current row per currency and `mode=series` accepts a date range.
+- Official reporting rates in foreign currency units per USD. Supply `countries` as a list or comma-separated names. A unique spelling match can resolve differences in case, accents and punctuation.
+- With countries, `latest` keeps each country’s newest quarter and latest amendment per currency. Without countries it uses the newest quarter overall. Set `date` for an inclusive effective-date cutoff. Series bounds apply to quarter-end record dates.
 - Each row carries `record_date` and `effective_date`; `mixed_record_dates` flags a result spanning quarters. Series previews hold 20 rows; `retrieved_records` discloses progress against `total_records`.
 - Series staging starts above 500 rows or on request via `canvas_id`; paging stops at 50,000 rows.
-- `country_not_found` error when a requested country has no records
+- A known country outside the range gets a coverage notice. `country_not_found` means none of the requested names could be found.
 
 ---
 
 ### `treasury_dataframe_describe` <sub>tool</sub>
 
-- Omit `name` to list the tenant's active dataframes, or supply one exact table name.
+- Omit `name` to list all active tables. Names match without regard to case. A miss lists the available names.
 - Returns provenance, created/expiry timestamps, row count, and column schema; `truncated` / `max_rows` disclose a capped source pull.
-- Table expiry defaults to 24h after staging, configurable with `CANVAS_TTL_MS`. Queries do not extend it, and a server restart or the shared canvas reaching its maximum lifetime (`CANVAS_ABSOLUTE_CAP_MS`, default 7 days) can remove a table sooner; describe lists only tables still on the canvas.
+- Table expiry defaults to 24h after staging, configurable with `CANVAS_TTL_MS`. Queries do not extend it, and a server restart or the shared canvas reaching its maximum lifetime (`CANVAS_ABSOLUTE_CAP_MS`, default 7 days) can remove a table sooner; describe lists only tables still on the canvas. Over unauthenticated HTTP, a full pool can reclaim the least recently used idle canvas after 10 minutes.
 
 ---
 
 ### `treasury_dataframe_query` <sub>tool</sub>
 
 - Accepts one read-only SELECT; `row_limit` defaults to 1000 (max 10000) and `preview` may not exceed it. System catalogs, external-file functions, and SQL mutations are denied.
-- Returns rows and `row_count_capped`; errors distinguish `canvas_unavailable`, `system_catalog_access`, `invalid_sql`, `sql_execution_error`, `register_as_clash`, `missing_table`, and `invalid_query_bounds`.
+- Returns rows and `row_count_capped`; errors distinguish `canvas_unavailable`, `system_catalog_access`, `invalid_sql`, `sql_execution_error`, `query_out_of_memory`, `register_as_clash`, `missing_table`, and `invalid_query_bounds`.
 - `register_as` materializes the full result as a new dataframe with a fresh TTL. A name the system-catalog deny would refuse in SQL (`duckdb_tables`, `pg_class`, …) is refused with `system_catalog_access` before anything is staged.
 
 ---
 
 ### `treasury_dataframe_drop` <sub>tool</sub>
 
-- Accepts the exact `name` from `treasury_dataframe_describe`, a data tool's `canvas_id`, or query's `registered_as`; deletes that table and its provenance for the tenant.
+- Pass a name from `treasury_dataframe_describe`, a source tool’s `canvas_id` or a query’s `registered_as`. The lookup ignores ASCII letter case and removes only that table and its provenance.
 - Returns `name` and `dropped: true`; an absent or expired table returns `missing_table` with guidance to list active tables.
 - Disabled by default. Set `TREASURY_DATAFRAME_DROP_ENABLED=true` and `CANVAS_PROVIDER_TYPE=duckdb` to make it callable; the HTTP landing page shows the disabled tool and enable hint otherwise.
 
@@ -114,10 +125,9 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 Fiscal Data-specific:
 
-- All API values are strings; `"null"` means no value. Columns staged from Treasury API rows are VARCHAR — CAST to DECIMAL or DATE for arithmetic and date comparisons; a `register_as` table keeps the types its SELECT produced. DataCanvas requires `CANVAS_PROVIDER_TYPE=duckdb`; configured canvas tools report `canvas_unavailable` otherwise.
-- A filter value cannot contain a comma — the API reads one as the start of another condition — so every tool refuses it as `invalid_filter` before sending. The three convenience tools report `upstream_schema_changed` when the API renames or drops a field they read.
-- Curated catalog of 17 endpoints with field metadata — no discovery round-trip required; pass any endpoint path directly to `treasury_query_dataset` for datasets outside the catalog
-- Convenience tools for the three most-queried datasets — national debt, interest rates, exchange rates
+- Treasury returns numbers and dates as strings, with `"null"` for missing values. Staged source columns are VARCHAR. Cast before arithmetic, date functions, numeric comparisons, `ORDER BY`, `MIN` or `MAX`. A `register_as` table keeps the types its SELECT produced. DataCanvas requires `CANVAS_PROVIDER_TYPE=duckdb`.
+- Commas separate conditions in the API. Individual filter values containing commas fail as `invalid_filter`. The Fiscal Data convenience tools report `upstream_schema_changed` if a required field disappears.
+- With omitted or explicit `latest`, a range selects `series`. A single `date` selects a debt or yield observation, or sets the exchange-rate cutoff. Conflicting dates fail before any request.
 - DataCanvas integration: large pulls register as `df_<id>` dataframes queryable via DuckDB SQL, with automatic staging thresholds per tool
 - No API key required — the US Treasury Fiscal Data API is free and public
 
@@ -189,7 +199,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher to build; the installed server also runs on Node.js v24+.
+Requires [Bun v1.5.0](https://bun.sh/) or higher to build; the installed server also runs on Node.js v24+.
 
 ```sh
 git clone https://github.com/cyanheads/treasury-fiscaldata-mcp-server.git
@@ -214,7 +224,8 @@ cp .env.example .env
   bun run test             # Vitest test suite
   bun run lint:mcp         # Validate MCP definitions against spec
   bun run lint:deps        # Detect unused and missing dependencies with Knip
-  bun run verify:catalog   # Probe every catalog endpoint and field against the live API
+  bun run generate:catalog # Refresh the bundled Treasury directory
+  bun run verify:catalog   # Check live paths, fields and publication dates
   ```
 
   `verify:catalog` makes live Fiscal Data requests and runs separately from `devcheck` and the test suite. Run it after editing `src/services/fiscal-data/datasets.ts` and before a release.
@@ -227,13 +238,13 @@ cp .env.example .env
 docker run --rm -p 3010:3010 ghcr.io/cyanheads/treasury-fiscaldata-mcp-server:latest
 ```
 
-The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `/var/log/treasury-fiscaldata-mcp-server`. A native build-host dependency stage cross-installs DuckDB bindings for the target architecture, preserves the release-age and security checks, and removes unused musl bindings. OpenTelemetry peers are installed at the framework's declared ranges — build with `--build-arg OTEL_ENABLED=false` to omit them.
+The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `/var/log/treasury-fiscaldata-mcp-server`. The dependency stage installs only the target architecture’s glibc DuckDB bindings and preserves the release-age and security checks. OpenTelemetry peers are installed at the framework's declared ranges — build with `--build-arg OTEL_ENABLED=false` to omit them.
 
 To build locally, run `docker build -t treasury-fiscaldata-mcp-server .`. For stdio, use `docker run -i --rm -e MCP_TRANSPORT_TYPE=stdio ghcr.io/cyanheads/treasury-fiscaldata-mcp-server:latest` as the MCP client's launch command.
 
 ### DataCanvas SQL workflow
 
-Use the hosted endpoint, npm, or Docker for dataframe staging and SQL. Pass `canvas_id` to a data tool to stage its results, then use the returned minted `df_<id>` table identifier with `treasury_dataframe_describe` and `treasury_dataframe_query`. Treasury columns are VARCHAR: cast numeric and date columns before arithmetic, comparisons, or date operations. The input `canvas_id` enables staging; it does not name the output table.
+Use the hosted endpoint, npm or Docker. Pass `canvas_id` to request staging, then look up the returned table name with `treasury_dataframe_describe`. The input does not name the table. In `treasury_dataframe_query`, use the staged column names. Cast text before arithmetic, date functions, numeric comparisons, `ORDER BY`, `MIN` or `MAX`. For amounts, `TRY_CAST(NULLIF(col, 'null') AS DECIMAL(38, 6))` keeps missing values out of numeric calculations.
 
 ## Project structure
 
@@ -241,10 +252,11 @@ Use the hosted endpoint, npm, or Docker for dataframe staging and SQL. Pass `can
 |:----------|:--------|
 | `src/index.ts` | `createApp()` entry point — registers tools and inits services. |
 | `src/config/` | Server-specific environment variable parsing and validation with Zod. |
-| `src/mcp-server/tools/definitions/` | Tool definitions (`*.tool.ts`) — 5 data tools + 3 DataCanvas tools, including opt-in drop. |
+| `src/mcp-server/tools/definitions/` | Tool definitions (`*.tool.ts`) — 6 data tools + 3 DataCanvas tools, including opt-in drop. |
 | `src/mcp-server/tools/markdown-encoding.ts` | Encoders that keep table cells, code spans, and notices intact through a Markdown parse. |
-| `src/mcp-server/tools/endpoint-fetcher.ts` | The per-call request function the three convenience tools send every request through: one fetch budget, their own rejection reasons, and a check that each answer still lists the fields they read. |
-| `src/services/fiscal-data/` | Treasury Fiscal Data API client, embedded endpoint catalog, and types. |
+| `src/mcp-server/tools/endpoint-fetcher.ts` | Shared request budget, error mapping and response checks for debt, average interest and exchange rates. |
+| `src/services/fiscal-data/` | Treasury Fiscal Data API client, generated catalog, curated descriptions and types. |
+| `src/services/yield-curve/` | Treasury’s nominal and real XML feeds. |
 | `src/services/canvas-bridge/` | Adapter over the framework DataCanvas: one shared canvas per tenant, `df_<id>` minting, fixed per-table expiry, `register_as` catalog-name refusal. |
 | `tests/` | Unit and integration tests mirroring `src/`. |
 
@@ -254,7 +266,7 @@ See [`CLAUDE.md`](./CLAUDE.md) and [`AGENTS.md`](./AGENTS.md) for development gu
 
 - Handlers throw, framework catches — no `try/catch` in tool logic
 - Use `ctx.log` for request-scoped logging, `ctx.state` for tenant-scoped storage
-- All Treasury API values are strings — validate and CAST in downstream SQL; never fabricate missing fields
+- Cast staged text before numeric operations, sorting and extrema. Preserve missing values.
 - Register new tools via the arrays in `src/index.ts`
 
 ## Contributing
