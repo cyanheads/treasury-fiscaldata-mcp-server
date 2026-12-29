@@ -289,7 +289,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
         if (lossy !== undefined && Array.isArray(value))
           throw ctx.fail(
             'invalid_filter',
-            `The API cannot match ${JSON.stringify(lossy)} inside a list for ${field}: it drops a parenthesis that starts or ends a list member.`,
+            `The API cannot match "${lossy}" inside a list for ${field}: it drops a parenthesis that starts or ends a list member.`,
             {
               field,
               operator,
