@@ -127,15 +127,18 @@ describe('listDatasetsTool', () => {
     expect(JSON.stringify(r.content)).toContain(`/${path}`);
   });
 
-  it.each(['долг', '国債', '???'])('matches nothing for %s, which holds no word', async (search) => {
-    const r = await runToolContract(listDatasetsTool, { search });
-    expect(r.structuredContent).toMatchObject({
-      datasets: [],
-      total: 0,
-      notice: expect.stringContaining('broader words'),
-    });
-    expect(JSON.stringify(r.content)).toContain('No matching datasets');
-  });
+  it.each(['долг', '国債', '???'])(
+    'matches nothing for %s, which holds no word',
+    async (search) => {
+      const r = await runToolContract(listDatasetsTool, { search });
+      expect(r.structuredContent).toMatchObject({
+        datasets: [],
+        total: 0,
+        notice: expect.stringContaining('broader words'),
+      });
+      expect(JSON.stringify(r.content)).toContain('No matching datasets');
+    },
+  );
 
   it('reads a blank search as no search', async () => {
     const r = await runToolContract(listDatasetsTool, { search: '  ' });
