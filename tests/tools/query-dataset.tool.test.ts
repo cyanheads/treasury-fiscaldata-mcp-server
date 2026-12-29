@@ -30,7 +30,9 @@ import {
 } from '../helpers/markdown-read-back.js';
 
 // Mock the service module — must be hoisted before imports
-vi.mock('@/services/fiscal-data/fiscal-data-service.js', () => ({
+vi.mock('@/services/fiscal-data/fiscal-data-service.js', async (importOriginal) => ({
+  BASE_URL: (await importOriginal<typeof import('@/services/fiscal-data/fiscal-data-service.js')>())
+    .BASE_URL,
   getFiscalDataService: vi.fn(),
   initFiscalDataService: vi.fn(),
 }));
@@ -96,6 +98,48 @@ describe('queryDatasetTool', () => {
         ),
       buildFilterParam: vi.fn().mockReturnValue(''),
     } as unknown as ReturnType<typeof getFiscalDataService>);
+  });
+
+  it('accepts path and comma-separated field names without changing array input', async () => {
+    const path = '/v2/accounting/od/debt_to_penny';
+    const fields = ['record_date', 'tot_pub_debt_out_amt'];
+    // Aliases are resolved before parsing, so the canonical schema requires a key absent here.
+    const definition: Parameters<typeof runToolContract>[0] = queryDatasetTool;
+    const result = await runToolContract(definition, {
+      path,
+      fields: 'record_date, tot_pub_debt_out_amt',
+    });
+    expect(result.structuredContent).toMatchObject({ endpoint: path });
+    expect(contentText(result.content)).toContain(path);
+    expect(getFiscalDataService().fetchPage).toHaveBeenCalledWith(
+      expect.anything(),
+      path,
+      expect.objectContaining({ fields }),
+    );
+    const collision = await runToolContract(definition, { path, endpoint: path });
+    expect(contentText(collision.content)).toContain('alias');
+    expect(
+      queryDatasetTool.input.safeParse({ endpoint: path, fields: 'record_date, ' }).success,
+    ).toBe(false);
+  });
+
+  it('suggests a distinct projection for text equality misses, excluding dates', async () => {
+    const page = makeEnvelope([]);
+    page.meta.dataTypes.country = 'STRING';
+    vi.mocked(getFiscalDataService().fetchPage).mockResolvedValue(page);
+    const result = await runToolContract(queryDatasetTool, {
+      endpoint: '/v1/accounting/od/rates_of_exchange',
+      filters: [
+        { field: 'country', operator: 'in', value: ['japan'] },
+        { field: 'record_date', operator: 'eq', value: '2025-10-01' },
+      ],
+    });
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining('fields: ["country"]'),
+    });
+    const text = readBlockquotes(contentText(result.content)).join(' ');
+    expect(text).toContain('fields: ["country"]');
+    expect(text).not.toContain('fields: ["record_date"]');
   });
 
   it('returns rows and metadata for valid input', async () => {
@@ -897,7 +941,8 @@ describe('queryDatasetTool', () => {
         fetchPage: vi.fn().mockResolvedValue(makeEnvelope([], 0)),
         buildFilterParam: vi.fn().mockReturnValue(''),
       } as unknown as ReturnType<typeof getFiscalDataService>);
-      const endpoint = `/v9/${HOSTILE_VALUE}`;
+      // Raw fragments are refused before catalog lookup.
+      const endpoint = `/v9/${HOSTILE_VALUE.replaceAll('#', '%23')}`;
 
       const result = await runToolContract(queryDatasetTool, { endpoint });
       const notice = (result.structuredContent as { notice: string }).notice;
@@ -953,6 +998,45 @@ describe('rejected and stalled queries through the real service, on both surface
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['auctions_query', 'treasury_securities_auctions_v2'],
+    ['upcoming_auctions', 'upcoming_auctions_v2'],
+    ['frn_daily_indexes', 'frn_daily_indexes_v2'],
+    ['tips_cpi_data_summary', 'tips_cpi_data_summary_v2'],
+    ['tips_cpi_data_detail', 'tips_cpi_data_detail_v2'],
+  ])('preserves the requested %s path and names its successor', async (legacy, replacement) => {
+    const endpoint = `/v1/accounting/od/${legacy}`;
+    const successor = `/v1/accounting/od/${replacement}`;
+    const fetchMock = vi.fn((_input: Parameters<typeof fetch>[0]) =>
+      Promise.resolve(jsonOk(envelopeBody([], 0, ['cusip']))),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await runToolContract(queryDatasetTool, { endpoint: endpoint.slice(1) });
+    expect(new URL(String(fetchMock.mock.calls[0]?.[0])).pathname).toBe(
+      `/services/api/fiscal_service${endpoint}`,
+    );
+    expect(result.structuredContent).toMatchObject({
+      endpoint,
+      notice: expect.stringContaining('No rows matched'),
+    });
+    const notice = (result.structuredContent as { notice: string }).notice;
+    expect(notice).toContain(successor);
+    expect(readBlockquotes(contentText(result.content)).join(' ')).toContain(successor);
+    if (legacy === 'tips_cpi_data_detail') expect(notice).toContain('2026-12-01');
+
+    const current = await runToolContract(queryDatasetTool, { endpoint: successor });
+    expect(contentText(current.content)).not.toContain('superseded');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => notFoundText()),
+    );
+    const missing = await runToolContract(queryDatasetTool, { endpoint });
+    const { error } = missing.structuredContent as ErrorEnvelope;
+    expect(error.data.reason).toBe('invalid_endpoint');
+    expect(error.data.recovery?.hint).toContain(successor);
+    expect(contentText(missing.content)).toContain(successor);
   });
 
   it('lists every field of a 114-field endpoint with the replace-the-name hint', async () => {
@@ -1337,6 +1421,324 @@ describe('rejected and stalled queries through the real service, on both surface
       });
       expect(error.data.reason).toBeUndefined();
       expect(contentText(result.content)).toContain('retryable');
+    });
+  });
+
+  describe('normalized queries and staged windows', () => {
+    beforeEach(() => vi.mocked(getCanvasBridge).mockReturnValue(undefined));
+    const endpoint = OFF_CATALOG_ENDPOINT;
+    const definition: Parameters<typeof runToolContract>[0] = queryDatasetTool;
+    function pages(total: number) {
+      const request = vi.fn(async (url: string) => {
+        const n = Number(new URL(url).searchParams.get('page[number]'));
+        return jsonOk(envelopeBody([{ n: String(n) }], total, ['n']));
+      });
+      vi.stubGlobal('fetch', request);
+      return request;
+    }
+    it('returns a complete ordinary page if staging is disabled', async () => {
+      pages(3);
+      const r = await runToolContract(queryDatasetTool, {
+        endpoint,
+        page_size: 1,
+        canvas_id: 'yes',
+      });
+      expect(r.structuredContent).toMatchObject({ data: [{ n: '1' }], total_count: 3 });
+      expect(contentText(r.content)).toContain('no table was created');
+    });
+    it.each(['?', '#x', '?x=1', '#'])(
+      'refuses endpoint suffix %s before a request',
+      async (suffix) => {
+        const request = pages(1);
+        const r = await runToolContract(definition, { path: DEBT + suffix });
+        expect(r.structuredContent).toMatchObject({
+          error: { data: { reason: 'invalid_endpoint' } },
+        });
+        expect(contentText(r.content)).toContain('filters');
+        expect(request).not.toHaveBeenCalled();
+      },
+    );
+    it('combines a full URL alias, CSV fields, eq lists and singleton null', async () => {
+      const request = pages(1);
+      const r = await runToolContract(definition, {
+        path: `https://api.fiscaldata.treasury.gov/services/api/fiscal_service${DEBT}/`,
+        fields: 'record_date,src_line_nbr',
+        filters: [
+          { field: 'src_line_nbr', operator: 'eq', value: ['1', '2'] },
+          { field: 'record_date', operator: 'eq', value: ['null'] },
+        ],
+      });
+      expect(r.structuredContent).toMatchObject({
+        endpoint: DEBT,
+        applied_filters: 'src_line_nbr:in:(1,2),record_date:eq:null',
+      });
+      expect(contentText(r.content)).toContain('src_line_nbr:in:(1,2)');
+      expect(request).toHaveBeenCalledTimes(1);
+    });
+    it.each(['gt', 'gte', 'lt', 'lte'] as const)('rejects ambiguous %s lists', async (operator) => {
+      const request = pages(1);
+      const r = await runToolContract(queryDatasetTool, {
+        endpoint,
+        filters: [{ field: 'amount', operator, value: ['1', '2'] }],
+      });
+      expect(r.structuredContent).toMatchObject({ error: { data: { reason: 'invalid_filter' } } });
+      expect(contentText(r.content)).toContain(operator);
+      expect(request).not.toHaveBeenCalled();
+    });
+    it.each([404, 503])('repairs projected DATE filters before classifying %i', async (status) => {
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce(status === 404 ? notFoundText() : htmlPage(503))
+        .mockResolvedValueOnce(jsonOk(JSON.stringify(makeEnvelope([]))))
+        .mockResolvedValueOnce(
+          jsonOk(envelopeBody([{ tot_pub_debt_out_amt: '5' }], 2, ['tot_pub_debt_out_amt'])),
+        );
+      vi.stubGlobal('fetch', request);
+      const r = await runToolContract(queryDatasetTool, {
+        endpoint,
+        fields: ['tot_pub_debt_out_amt'],
+        page_number: 2,
+        page_size: 1,
+        filters: [{ field: 'record_date', operator: 'gte', value: '2025-7-31' }],
+      });
+      expect(r.structuredContent).toMatchObject({ applied_filters: 'record_date:gte:2025-07-31' });
+      expect(contentText(r.content)).toContain('2025-07-31');
+      expect(new URL(request.mock.calls[2]?.[0]).searchParams.get('filter')).toBe(
+        'record_date:gte:2025-07-31',
+      );
+      expect(request).toHaveBeenCalledTimes(3);
+    });
+    it.each(['DATE', 'CURRENCY9', 'CURRENCY1', 'CURRENCY3', 'PERCENTAGE_PRECISE'])(
+      'identifies the bad second %s member on 503',
+      async (type) => {
+        const probe = makeEnvelope([]);
+        probe.meta.dataTypes = { record_date: type };
+        const request = vi
+          .fn()
+          .mockResolvedValueOnce(htmlPage(503))
+          .mockResolvedValueOnce(jsonOk(JSON.stringify(probe)))
+          .mockResolvedValue(jsonOk(envelopeBody([])));
+        vi.stubGlobal('fetch', request);
+        const r = await runToolContract(queryDatasetTool, {
+          endpoint,
+          filters: [
+            {
+              field: 'record_date',
+              operator: 'eq',
+              value: [type === 'DATE' ? '2025-01-01' : '1', 'abc'],
+            },
+          ],
+        });
+        expect(r.structuredContent).toMatchObject({
+          error: { data: { reason: 'invalid_filter', field: 'record_date', value: 'abc' } },
+        });
+        expect(contentText(r.content)).toContain('abc');
+        if (type === 'DATE')
+          expect((r.structuredContent as ErrorEnvelope).error.data.recovery?.hint).toContain(
+            'YYYY-MM-DD',
+          );
+        expect(request).toHaveBeenCalledTimes(2);
+      },
+    );
+    it.each([
+      [6, 9, 5],
+      [5, 3, 2],
+    ])('stages %i pages up to the last and previews none', async (page_count, total, count) => {
+      const register = useBridge('df_QRYDS_00005');
+      const request = pages(total);
+      const r = await runToolContract(queryDatasetTool, {
+        endpoint,
+        page_size: 1,
+        page_number: 2,
+        page_count,
+        preview: 0,
+        canvas_id: 'yes',
+      });
+      expect(r.structuredContent).toMatchObject({
+        data: [],
+        shown: 0,
+        cap: 0,
+        truncated: true,
+        total_count: total,
+        canvas_id: 'df_QRYDS_00005',
+      });
+      expect(contentText(r.content)).not.toContain('No rows returned');
+      expect(contentText(r.content)).toContain('df_QRYDS_00005');
+      if (page_count === 6) expect(contentText(r.content)).toContain('page_number: 7');
+      expect(request).toHaveBeenCalledTimes(count);
+      expect(register).toHaveBeenCalledTimes(1);
+      expect(register).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          rows: Array.from({ length: count }, (_, i) => ({ n: String(i + 2) })),
+          queryParams: expect.objectContaining({ page_number: 2, page_count: count }),
+        }),
+      );
+    });
+    it('uses equality for a parenthesized singleton and refuses a lossy list', async () => {
+      const request = pages(1);
+      const country = 'Cambodia (Khmer)';
+      const rates = '/v1/accounting/od/rates_of_exchange';
+      const r = await runToolContract(queryDatasetTool, {
+        endpoint: rates,
+        filters: [{ field: 'country', operator: 'in', value: [country] }],
+      });
+      expect(r.structuredContent).toMatchObject({ applied_filters: 'country:eq:Cambodia (Khmer)' });
+      for (const operator of ['eq', 'in'] as const) {
+        const rejected = await runToolContract(queryDatasetTool, {
+          endpoint: rates,
+          filters: [{ field: 'country', operator, value: ['Japan', country] }],
+        });
+        expect(rejected.structuredContent).toMatchObject({
+          error: { data: { reason: 'invalid_filter' } },
+        });
+        expect(contentText(rejected.content)).toContain('separate');
+      }
+      expect(request).toHaveBeenCalledTimes(1);
+    });
+    it('warns that a selection can add amounts together', () => {
+      const description = queryDatasetTool.input.shape.fields.description;
+      expect(description).toContain('adds up the amounts');
+      expect(description).toContain('classification_id');
+    });
+    // Treasury strips one leading "(" and trailing ")" from each member. Interior parentheses survive.
+    it.each([
+      ['Maritime Guaranteed Loan (Title XI) Fund'],
+      ['Interest on Treasury Debt Securities (Gross):'],
+      ['Change in Balance of Uncollected Funds (closing balance $0'],
+    ])('keeps %s in a list Treasury matches whole', async (label) => {
+      const request = pages(1);
+      const r = await runToolContract(queryDatasetTool, {
+        endpoint: '/v1/accounting/mts/mts_table_6c',
+        filters: [
+          { field: 'classification_desc', operator: 'in', value: [label, 'Federal Funds'] },
+        ],
+      });
+      expect(r.structuredContent).toMatchObject({
+        applied_filters: `classification_desc:in:(${label},Federal Funds)`,
+      });
+      expect(contentText(r.content)).toContain(`classification_desc:in:(${label},Federal Funds)`);
+      expect(request).toHaveBeenCalledTimes(1);
+    });
+    it.each(['(08)020X4444', '(Off-Budget)', 'Public Issues (Accrual Basis)'])(
+      'refuses a list holding %s, whose edge parenthesis Treasury strips',
+      async (label) => {
+        const request = pages(1);
+        const r = await runToolContract(queryDatasetTool, {
+          endpoint,
+          filters: [{ field: 'n', operator: 'in', value: ['Federal Funds', label] }],
+        });
+        expect(r.structuredContent).toMatchObject({
+          error: { data: { reason: 'invalid_filter', field: 'n', value: label } },
+        });
+        expect(contentText(r.content)).toContain('separate eq');
+        expect(request).not.toHaveBeenCalled();
+      },
+    );
+    it.each([
+      ['//v2/accounting/od/debt_to_penny', DEBT],
+      ['/v2//accounting/od/debt_to_penny//', DEBT],
+      [
+        'https://api.fiscaldata.treasury.gov/services/api/fiscal_service//v2/accounting/od/debt_to_penny',
+        DEBT,
+      ],
+    ])('reads the repeated slashes in %s as one', async (raw, path) => {
+      const request = pages(1);
+      const r = await runToolContract(queryDatasetTool, { endpoint: raw });
+      expect(r.structuredContent).toMatchObject({ endpoint: path });
+      expect(contentText(r.content)).toContain(`\`${path}\``);
+      expect(new URL(String(request.mock.calls[0]?.[0])).pathname).toBe(
+        `/services/api/fiscal_service${path}`,
+      );
+    });
+    it.each([
+      '',
+      '/',
+      '..',
+      '../../dtg/metadata',
+      '/v2/../../../dtg/metadata',
+      '/%2E%2e/%2e%2e/dtg/metadata',
+      'https://example.com/v2/accounting/od/debt_to_penny',
+      'https://api.fiscaldata.treasury.gov/services/api/fiscal_service_x/v2/accounting/od/debt_to_penny',
+    ])('says what an endpoint must be when given "%s"', async (raw) => {
+      const request = pages(1);
+      const r = await runToolContract(queryDatasetTool, { endpoint: raw });
+      expect(r.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_endpoint' } },
+      });
+      const text = contentText(r.content);
+      expect(text).toContain('/v2/accounting/od/debt_to_penny');
+      expect(text).toContain('treasury_list_datasets');
+      expect(text).not.toContain('page_size');
+      expect(request).not.toHaveBeenCalled();
+    });
+    it('refuses previews when no table can be delivered', async () => {
+      const request = pages(1);
+      for (const args of [{ preview: 0 }, { page_count: 2, canvas_id: 'yes' }]) {
+        const r = await runToolContract(queryDatasetTool, { endpoint, ...args });
+        expect(r.structuredContent).toMatchObject({
+          error: { data: { reason: 'staging_required' } },
+        });
+        expect(contentText(r.content)).toContain('canvas_id');
+      }
+      expect(request).not.toHaveBeenCalled();
+      const register = useBridge('df_QRYDS_00006').mockResolvedValueOnce(undefined);
+      const r = await runToolContract(queryDatasetTool, { endpoint, preview: 0, canvas_id: 'yes' });
+      expect(register).toHaveBeenCalledOnce();
+      expect(r.structuredContent).toMatchObject({ error: { data: { reason: 'staging_failed' } } });
+      expect(contentText(r.content)).toContain('Retry');
+    });
+    it('does not stage an empty window or call it a preview', async () => {
+      const register = useBridge('df_QRYDS_00005');
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => jsonOk(envelopeBody([], 0, ['n']))),
+      );
+      const r = await runToolContract(queryDatasetTool, {
+        endpoint,
+        page_count: 2,
+        preview: 0,
+        canvas_id: 'yes',
+      });
+      expect(r.structuredContent).toMatchObject({ data: [], total_count: 0 });
+      expect(r.structuredContent).not.toHaveProperty('truncated');
+      expect(contentText(r.content)).toContain('No rows matched');
+      expect(register).not.toHaveBeenCalled();
+    });
+    it('shares a deadline across later pages and does not stage on timeout', async () => {
+      vi.useFakeTimers();
+      const register = useBridge('df_QRYDS_00005');
+      const request = pages(4).mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 50_001);
+        return jsonOk(envelopeBody([{ n: '1' }], 4, ['n']));
+      });
+      const r = await runToolContract(queryDatasetTool, {
+        endpoint,
+        page_size: 1,
+        page_count: 4,
+        canvas_id: 'yes',
+      });
+      expect(r.structuredContent).toMatchObject({
+        error: { data: { reason: 'retry_deadline_exceeded' } },
+      });
+      expect(request).toHaveBeenCalledOnce();
+      expect(register).not.toHaveBeenCalled();
+    });
+    it('never registers a partial window', async () => {
+      const register = useBridge('df_QRYDS_00005');
+      const request = pages(4)
+        .mockResolvedValueOnce(jsonOk(envelopeBody([{ n: '1' }], 4, ['n'])))
+        .mockResolvedValueOnce(notFoundText())
+        .mockResolvedValueOnce(labelsOk(['n']));
+      const r = await runToolContract(queryDatasetTool, {
+        endpoint,
+        page_size: 1,
+        page_count: 4,
+        canvas_id: 'yes',
+      });
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(r.isError).toBe(true);
+      expect(register).not.toHaveBeenCalled();
     });
   });
 

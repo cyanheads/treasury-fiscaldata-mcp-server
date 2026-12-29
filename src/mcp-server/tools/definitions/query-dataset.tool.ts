@@ -6,33 +6,42 @@
  */
 
 import { type Context, type TypedFail, tool, z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { codeLiteral, markdownValue, quotedNotice } from '@/mcp-server/tools/markdown-encoding.js';
+import { nameList } from '@/mcp-server/tools/name-list.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
-import { DATASETS } from '@/services/fiscal-data/datasets.js';
+import { queryFields } from '@/services/fiscal-data/datasets.js';
 import {
   invalidDateMessage,
   invalidDateRecovery,
   normalizeFiscalDate,
 } from '@/services/fiscal-data/date-input.js';
 import {
+  BASE_URL,
   type FiscalDataService,
   getFiscalDataService,
 } from '@/services/fiscal-data/fiscal-data-service.js';
+import { replacementNotice } from '@/services/fiscal-data/superseded-endpoints.js';
 import type { FilterCondition, FiscalDataEnvelope } from '@/services/fiscal-data/types.js';
 
 export const queryDatasetTool = tool('treasury_query_dataset', {
   title: 'Query Treasury Fiscal Data Dataset',
   description:
-    'Query any Treasury Fiscal Data endpoint by path, field list, filters, sort, and page. Call treasury_list_datasets first to get the correct endpoint path and exact field names; a field name the endpoint lacks fails with an error listing every field it has. Filter syntax: each condition is { field, operator, value } where operator is eq/gt/gte/lt/lte/in (e.g., record_date:gte:2024-01-01). Multiple conditions are ANDed together. All response values are strings per the API contract, including numbers and dates; "null" (string) means no value. Supply canvas_id to stage the page result as a DataCanvas table — read its column schema with treasury_dataframe_describe, then run SQL over it with treasury_dataframe_query (requires CANVAS_PROVIDER_TYPE=duckdb on the server).',
+    'Query any Treasury Fiscal Data endpoint by path, field list, filters, sort, and page. Call treasury_list_datasets first to get the correct endpoint path and exact field names; a field name the endpoint lacks fails with an error listing every field it has. Filter syntax: each condition is { field, operator, value } where operator is eq/gt/gte/lt/lte/in (e.g., record_date:gte:2024-01-01). Multiple conditions are ANDed together. All response values are strings per the API contract, including numbers and dates; "null" (string) means no value. Supply canvas_id to stage one page or up to five consecutive pages (page_count) with an optional inline preview as a DataCanvas table — read its column schema with treasury_dataframe_describe, then run SQL over it with treasury_dataframe_query (requires CANVAS_PROVIDER_TYPE=duckdb on the server).',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   enrichment: {
+    truncated: z
+      .boolean()
+      .optional()
+      .describe('True when data shows fewer rows than the staged table.'),
+    shown: z.number().optional().describe('Rows shown inline when the preview is truncated.'),
+    cap: z.number().optional().describe('Inline preview limit when truncated.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Guidance when results are empty, the endpoint was not found in the catalog, or staging was requested.',
+        'Guidance when results are empty, the endpoint is superseded or absent from the catalog, or staging was requested.',
       ),
     totalCount: z
       .number()
@@ -45,13 +54,27 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
 
   errors: [
     {
+      reason: 'staging_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A multi-page request or preview lacks a nonempty canvas_id or an enabled canvas.',
+      recovery: 'Set canvas_id with DuckDB enabled or omit page_count and preview.',
+    },
+    {
+      reason: 'staging_failed',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'A requested preview or multi-page table could not be registered.',
+      recovery: 'Retry staging or omit page_count and preview to retrieve each page inline.',
+    },
+    {
       reason: 'invalid_endpoint',
+      thrownBy: 'service',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The endpoint path does not exist — the API answers 404 to the request, and again to a bare request for the same path when the query carried fields, filters, sort, or a later page',
+      when: 'The input contains a query, fragment or foreign URL, or the endpoint path does not exist — the API answers 404 to the request, and again to a bare request for the same path when the query carried fields, filters, sort, or a later page',
       recovery: 'Call treasury_list_datasets to find the correct endpoint path.',
     },
     {
       reason: 'invalid_field',
+      thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A name in fields, a filter, or sort does not exist on this endpoint; the message names each unknown name and lists every field the endpoint has',
       recovery:
@@ -59,6 +82,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     },
     {
       reason: 'sort_field_not_selected',
+      thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
       when: 'fields is set and leaves out a sort field — the API returns only the selected fields and sorts only by those, so it rejects the query',
       recovery: 'Add each sort field to fields, or omit fields.',
@@ -66,12 +90,13 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A filter value contains a comma, which the API reads as the start of another condition, so the call is refused before any request; a DATE filter value is not a valid YYYY-MM-DD calendar date; a numeric filter value does not match its column type on a 503 response; or the API rejected a page-1 query with a filter or sort whose every field name exists on the endpoint and whose sort fields are all selected, so the filter or sort expression itself was refused',
+      when: 'A comparison other than eq or in received multiple values, a list holds a value that starts with "(" or ends with ")", a filter value contains a comma, which the API reads as the start of another condition, so the call is refused before any request; a DATE filter value is not a valid YYYY-MM-DD calendar date; a numeric filter value does not match its column type on a 503 response; or the API rejected a page-1 query with a filter or sort whose every field name exists on the endpoint and whose sort fields are all selected, so the filter or sort expression itself was refused',
       recovery:
         'Remove any comma from filter values: the API reads one as the start of another condition (write 1000, not 1,000). If none has one, resend without sort, then with one filter at a time, to find the expression the API refuses.',
     },
     {
       reason: 'page_out_of_range',
+      thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
       when: 'page_number is past the last page of the matched set — the API rejects the query although every field name in it exists',
       recovery:
@@ -79,17 +104,17 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     },
   ],
 
+  inputAliases: { path: 'endpoint' },
   input: z.object({
     endpoint: z
       .string()
       .describe(
-        'Endpoint path returned by treasury_list_datasets (e.g., "/v2/accounting/od/debt_to_penny"). The leading slash is optional.',
+        'Endpoint path returned by treasury_list_datasets (e.g., "/v2/accounting/od/debt_to_penny"). The leading slash is optional. A full Fiscal Data API URL without query or fragment also works.',
       ),
-    fields: z
-      .array(z.string())
+    fields: nameList
       .optional()
       .describe(
-        'Fields to return. Omit to return all fields. Specify field names exactly as listed by treasury_list_datasets; an unknown name fails with an error listing every field the endpoint has. A selection returns the distinct combinations of its fields, so total_count and total_pages count those combinations rather than the records behind them.',
+        'Fields to return. Omit to return all fields. Specify field names exactly as listed by treasury_list_datasets; an unknown name fails with an error listing every field the endpoint has. A selection returns the distinct combinations of its fields, so total_count and total_pages count those combinations rather than the records behind them. On the Daily and Monthly Treasury Statements, Treasury also adds up the amounts of the records it merges, so select the columns that identify a record (classification_id on MTS tables) with any amount.',
       ),
     filters: z
       .array(
@@ -127,7 +152,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
                   .describe('List of values for "in" operator.'),
               ])
               .describe(
-                'Filter value. For "in", pass an array of strings. Dates use YYYY-MM-DD format. A value cannot contain a comma: the API reads one as the start of another condition.',
+                'Text values must match exactly, including case and punctuation. For multiple values use in or eq (converted to in). Query a value that starts with "(" or ends with ")" on its own with eq. Other comparisons require one value. Dates use YYYY-MM-DD format. A value cannot contain a comma: the API reads one as the start of another condition.',
               ),
           })
           /**
@@ -156,7 +181,24 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
       .max(10000)
       .default(100)
       .describe(
-        'Rows per page. Default 100. Raise to 10000 to minimize round trips for small datasets. For large time-series pulls, use canvas_id with treasury_dataframe_query instead.',
+        'Rows per page. Default 100. Raise to 10000 to minimize round trips for small datasets. For larger pulls set canvas_id and page_count, then query the staged rows with treasury_dataframe_query.',
+      ),
+    page_count: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        'Consecutive pages starting at page_number. Defaults to 1. Above 1 requires canvas_id. Values above 5 are clamped to 5 with a notice.',
+      ),
+    preview: z
+      .number()
+      .int()
+      .min(0)
+      .max(10000)
+      .optional()
+      .describe(
+        'First rows to show inline when staging with canvas_id. Defaults to the entire page for one page or 20 rows for multiple pages. Zero stages without inline rows.',
       ),
     page_number: z
       .number()
@@ -170,7 +212,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
       .string()
       .optional()
       .describe(
-        'Set any non-empty value to stage this page as a DataCanvas table for SQL analysis — the value only requests staging; the server picks the table name. The assigned name (df_XXXXX_XXXXX) comes back in the output canvas_id; pass it to treasury_dataframe_describe, then treasury_dataframe_query. Omit to receive results inline only. Requires CANVAS_PROVIDER_TYPE=duckdb on the server.',
+        'Set any non-empty value to stage the requested pages as a DataCanvas table for SQL analysis — the value only requests staging; the server picks the table name. The assigned name (df_XXXXX_XXXXX) comes back in the output canvas_id; pass it to treasury_dataframe_describe, then treasury_dataframe_query. Omit to receive results inline only. Requires CANVAS_PROVIDER_TYPE=duckdb on the server.',
       ),
   }),
 
@@ -179,7 +221,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     data: z
       .array(z.record(z.string(), z.string()))
       .describe(
-        'Rows returned. All values are strings per API contract — including numeric and date fields. Convert in the calling context. Null values appear as the string "null".',
+        'Rows returned inline, possibly a preview of the staged table. All values are strings per API contract — including numeric and date fields. Convert in the calling context. Null values appear as the string "null".',
       ),
     total_count: z
       .number()
@@ -187,7 +229,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
         'Total rows matching the query (across all pages). With fields set, each row is a distinct combination of those fields, so this counts combinations, not records.',
       ),
     total_pages: z.number().describe('Total pages at the current page_size.'),
-    page_number: z.number().describe('Current page (1-indexed).'),
+    page_number: z.number().describe('Starting page (1-indexed).'),
     page_size: z.number().describe('Rows per page.'),
     field_labels: z
       .record(z.string(), z.string())
@@ -200,7 +242,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
       .string()
       .optional()
       .describe(
-        'DuckDB table name (df_XXXXX_XXXXX) holding this page. Pass it to treasury_dataframe_describe for the column schema, then use it as the FROM target in treasury_dataframe_query SQL. Absent when nothing was staged.',
+        'DuckDB table name (df_XXXXX_XXXXX) holding the retrieved pages. Pass it to treasury_dataframe_describe for the column schema, then use it as the FROM target in treasury_dataframe_query SQL. Absent when nothing was staged.',
       ),
     canvas_expires_at: z.string().optional().describe('ISO 8601 expiry for the canvas dataframe.'),
   }),
@@ -218,13 +260,49 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
      * and the staged provenance — reads the normalized values.
      */
     const budgetStart = Date.now();
-    const endpoint = withLeadingSlash(input.endpoint.trim());
+    const endpoint = normalizeEndpoint(ctx, input.endpoint.trim());
+    const pageCount = Math.min(input.page_count ?? 1, 5);
+    const needsTable = pageCount > 1 || input.preview !== undefined;
+    const bridge = input.canvas_id ? getCanvasBridge() : undefined;
+    if (needsTable && (!input.canvas_id?.trim() || !bridge))
+      throw ctx.fail(
+        'staging_required',
+        'Multi-page queries and previews require canvas_id and an enabled DataCanvas.',
+      );
     const fields = input.fields?.map((name) => name.trim());
-    let filters: FilterCondition[] | undefined = input.filters?.map((f) => ({
-      field: f.field.trim(),
-      operator: f.operator,
-      value: f.value,
-    }));
+    let filters = input.filters?.map(({ field, operator, value }): FilterCondition => {
+      field = field.trim();
+      if (Array.isArray(value)) {
+        if (value.length === 1 && value[0] !== undefined) value = value[0];
+        else if (operator === 'eq') operator = 'in';
+        else if (operator !== 'in')
+          throw ctx.fail('invalid_filter', `Filter ${field} with ${operator} requires one value.`, {
+            field,
+            operator,
+            recovery: {
+              hint: 'Pass a single comparison value or use in for a list of alternatives.',
+            },
+          });
+      }
+      if (operator === 'in') {
+        const lossy = (Array.isArray(value) ? value : [value]).find(hasEdgeParenthesis);
+        if (lossy !== undefined && Array.isArray(value))
+          throw ctx.fail(
+            'invalid_filter',
+            `The API cannot match ${JSON.stringify(lossy)} inside a list for ${field}: it drops a parenthesis that starts or ends a list member.`,
+            {
+              field,
+              operator,
+              value: lossy,
+              recovery: {
+                hint: 'Send a separate eq query for each value that starts with "(" or ends with ")".',
+              },
+            },
+          );
+        if (lossy !== undefined) operator = 'eq';
+      }
+      return { field, operator, value };
+    });
     const sort = input.sort
       ?.split(',')
       .map((term) => term.trim())
@@ -237,12 +315,16 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
      * match.
      */
     const noticeSegments: string[] = [];
+    if (input.page_count && input.page_count > pageCount)
+      noticeSegments.push(`Clamped page_count from ${input.page_count} to ${pageCount}.`);
 
     // Soft catalog check — warn but don't block if endpoint isn't in the catalog
-    const catalogEntry = DATASETS.find((d) => d.endpoint === endpoint);
-    if (!catalogEntry) {
+    const catalogFields = queryFields(endpoint);
+    const replacement = replacementNotice(endpoint);
+    if (replacement) noticeSegments.push(replacement);
+    else if (!catalogFields) {
       noticeSegments.push(
-        `Endpoint "${endpoint}" was not found in the local catalog. The request was sent to the API anyway; treasury_list_datasets covers the curated set and will not list this endpoint's field names.`,
+        `Endpoint "${endpoint}" was not found in the local catalog. The request was sent to the API anyway; treasury_list_datasets will not list this endpoint's field names.`,
       );
     }
 
@@ -252,9 +334,9 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
      * comma so `fetchPage`'s pre-flight comma refusal still fires first with
      * its exact message and recovery.
      */
-    const catalogFieldNames = new Set(catalogEntry?.fields.map((f) => f.name) ?? []);
+    const catalogFieldNames = new Set(catalogFields?.map((f) => f.name) ?? []);
     const catalogDateFields = new Set(
-      catalogEntry?.fields.filter((f) => f.type === 'DATE').map((f) => f.name) ?? [],
+      catalogFields?.filter((f) => f.type === 'DATE').map((f) => f.name) ?? [],
     );
     if (filters?.length && catalogDateFields.size > 0 && !hasCommaInFilterValues(filters)) {
       filters = validateAndNormalizeDateFilters(ctx, endpoint, filters, catalogDateFields).filters;
@@ -268,7 +350,29 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     if (filters?.length) fetchOpts.filters = filters;
     if (sort) fetchOpts.sort = sort;
 
-    let envelope = await fetchPageWithReroute(ctx, svc, endpoint, fetchOpts);
+    let envelope: FiscalDataEnvelope;
+    const initialFilters = filters;
+    if (
+      initialFilters?.some((f) => !catalogFieldNames.has(f.field) && filterMayNeedDateHandling(f))
+    ) {
+      fetchOpts.inspectTypes = (types) => {
+        const dates = new Set(
+          initialFilters.filter((f) => types[f.field] === 'DATE').map((f) => f.field),
+        );
+        const checked = validateAndNormalizeDateFilters(ctx, endpoint, initialFilters, dates);
+        if (checked.changed) throw new CorrectedDates(checked.filters);
+      };
+    }
+    try {
+      envelope = await fetchPageWithReroute(ctx, svc, endpoint, fetchOpts);
+    } catch (error) {
+      if (!(error instanceof CorrectedDates)) throw error;
+      filters = error.filters;
+      fetchOpts.filters = filters;
+      delete fetchOpts.inspectTypes;
+      envelope = await fetchPageWithReroute(ctx, svc, endpoint, { ...fetchOpts, budgetStart });
+    }
+    delete fetchOpts.inspectTypes;
 
     /**
      * Fallback for off-catalog endpoints or unlisted fields on curated-subset
@@ -280,8 +384,8 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
      * map on the same 50 s budget. Invalid `DATE` values fail immediately;
      * valid unpadded dates re-fetch once with normalized `YYYY-MM-DD` values.
      */
+    let dataTypes = envelope.meta?.dataTypes;
     if (filters?.length) {
-      let dataTypes = envelope.meta?.dataTypes;
       if (fields?.length) {
         const needsTypeProbe = filters.some(
           (f) =>
@@ -296,7 +400,11 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
               dataTypes = { ...dataTypes, ...probe.meta.dataTypes };
             }
           } catch (err) {
-            if (ctx.signal.aborted) throw err;
+            if (ctx.signal.aborted || (err instanceof Error && err.name === 'AbortError'))
+              throw err;
+            noticeSegments.push(
+              'Could not verify the omitted filter column types. Check date formatting before relying on this result.',
+            );
           }
         }
       }
@@ -335,6 +443,34 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     const totalCount = envelope.meta['total-count'];
     const totalPages = envelope.meta['total-pages'];
     const fieldLabels = envelope.meta.labels ?? {};
+    const rows = envelope.data;
+    const lastPage = Math.min(input.page_number + pageCount - 1, totalPages);
+    if (pageCount > 1 && totalCount > 0) {
+      for (let n = input.page_number; n <= lastPage; n++) {
+        const page =
+          n === input.page_number
+            ? envelope
+            : await fetchPageWithReroute(ctx, svc, endpoint, {
+                ...fetchOpts,
+                budgetStart,
+                pageNumber: n,
+              });
+        const expected = Math.min(input.page_size, totalCount - (n - 1) * input.page_size);
+        if (
+          page.meta['total-count'] !== totalCount ||
+          page.meta['total-pages'] !== totalPages ||
+          page.data.length !== expected
+        ) {
+          throw serviceUnavailable(
+            `Page ${n} is incomplete or the result set changed. Retry the full page range.`,
+            { retryable: true },
+          );
+        }
+        if (n !== input.page_number) rows.push(...page.data);
+      }
+    }
+    const cap = input.preview ?? (pageCount > 1 ? 20 : rows.length);
+    const data = cap < rows.length ? rows.slice(0, cap) : rows;
 
     ctx.log.info('Dataset queried', {
       endpoint,
@@ -349,12 +485,12 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
     let canvasId: string | undefined;
     let canvasExpiresAt: string | undefined;
 
-    if (input.canvas_id !== undefined && input.canvas_id !== '') {
-      const bridge = getCanvasBridge();
+    if (input.canvas_id) {
+      ctx.signal.throwIfAborted();
       const registered =
-        bridge && envelope.data.length > 0
+        bridge && rows.length > 0
           ? await bridge.registerDataframe(ctx, {
-              rows: envelope.data,
+              rows,
               sourceTool: 'treasury_query_dataset',
               queryParams: {
                 endpoint,
@@ -363,6 +499,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
                 sort,
                 page_size: input.page_size,
                 page_number: input.page_number,
+                ...(pageCount > 1 && { page_count: lastPage - input.page_number + 1 }),
               },
             })
           : undefined;
@@ -370,15 +507,17 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
         canvasId = registered.tableName;
         canvasExpiresAt = registered.expiresAt;
         noticeSegments.push(
-          `Staged this page's ${envelope.data.length} rows as table "${canvasId}". Read its column schema with treasury_dataframe_describe, then query it with treasury_dataframe_query — every column is VARCHAR, so CAST to DECIMAL or DATE for arithmetic.`,
+          `Staged ${pageCount > 1 ? `pages ${input.page_number}–${lastPage} with` : "this page's"} ${rows.length} rows as table "${canvasId}". Read its column schema with treasury_dataframe_describe, then query it with treasury_dataframe_query — every column is VARCHAR, so CAST to DECIMAL or DATE for arithmetic, numeric comparisons, ORDER BY, MIN and MAX.`,
         );
-      } else if (envelope.data.length > 0) {
-        /**
-         * Staging was asked for and no table came back. Without a word here the
-         * response is a page of rows and an absent `canvas_id`, which reads as
-         * the tool ignoring the parameter. An empty page needs no such line —
-         * the zero-match guidance below already covers it.
-         */
+        if (lastPage < totalPages)
+          noticeSegments.push(`Continue with page_number: ${lastPage + 1}.`);
+        if (data.length < rows.length)
+          noticeSegments.push(`Showing ${data.length} of ${rows.length} staged rows inline.`);
+      } else if (needsTable && rows.length) {
+        throw ctx.fail('staging_failed', 'Could not stage all retrieved rows.', {
+          retryable: true,
+        });
+      } else if (rows.length > 0) {
         noticeSegments.push(
           'Staging was requested but no table was created — DataCanvas requires CANVAS_PROVIDER_TYPE=duckdb on the server. The rows returned are the whole page.',
         );
@@ -393,13 +532,29 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
       noticeSegments.push(
         `No rows matched the query on endpoint "${endpoint}". If filtering, check the values: dates use YYYY-MM-DD, an eq date matches only a day the dataset has a record for (gte/lte cover a range), and text values must match exactly.`,
       );
+      const textFields = new Set<string>();
+      for (const { field, operator } of filters ?? []) {
+        if (operator !== 'eq' && operator !== 'in') continue;
+        const type =
+          dataTypes && Object.hasOwn(dataTypes, field)
+            ? dataTypes[field]
+            : catalogFields?.find((column) => column.name === field)?.type;
+        if (type === 'STRING') textFields.add(field);
+      }
+      for (const field of textFields) {
+        noticeSegments.push(
+          `List published values with treasury_query_dataset on the same endpoint, fields: ${JSON.stringify([field])} and no filters or sort.`,
+        );
+      }
     }
 
-    if (noticeSegments.length > 0) ctx.enrich.notice(noticeSegments.join(' '));
+    if (data.length < rows.length)
+      ctx.enrich.truncated({ shown: data.length, cap, guidance: noticeSegments.join(' ') });
+    else if (noticeSegments.length > 0) ctx.enrich.notice(noticeSegments.join(' '));
 
     return {
       endpoint,
-      data: envelope.data,
+      data,
       total_count: totalCount,
       total_pages: totalPages,
       page_number: input.page_number,
@@ -425,7 +580,7 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
         `**Canvas:** \`${result.canvas_id}\` (expires ${result.canvas_expires_at ?? 'unknown'})`,
       );
     }
-    if (result.data.length === 0) lines.push('\n_No rows returned._');
+    if (result.data.length === 0 && !result.canvas_id) lines.push('\n_No rows returned._');
     /**
      * The header names each field — what a caller passes back in `fields`,
      * `filters`, and `sort`, and what keys every row in `structuredContent` —
@@ -452,9 +607,50 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
   },
 });
 
-/** The API's form of an endpoint path: one leading slash, which the base URL lacks. */
-function withLeadingSlash(path: string): string {
-  return path.startsWith('/') ? path : `/${path}`;
+/** Leave the rejected request's retry loop before resending a corrected selection. */
+class CorrectedDates extends McpError {
+  readonly filters: FilterCondition[];
+  constructor(filters: FilterCondition[]) {
+    super(JsonRpcErrorCode.ValidationError, 'Unpadded dates in rejected query', {
+      retryable: false,
+    });
+    this.filters = filters;
+  }
+}
+
+/** The path as the catalog spells it. Only a path that stays under the API root is sent. */
+function normalizeEndpoint(ctx: QueryDatasetCtx, raw: string): string {
+  if (/[?#]/.test(raw)) {
+    throw ctx.fail(
+      'invalid_endpoint',
+      'Expected a Fiscal Data endpoint path without a query or fragment.',
+      {
+        recovery: {
+          hint: 'Pass fields, filters, sort, page_size and page_number through their own inputs.',
+        },
+      },
+    );
+  }
+  const path = raw.startsWith(`${BASE_URL}/`) ? raw.slice(BASE_URL.length) : raw;
+  const endpoint = `/${path.split('/').filter(Boolean).join('/')}`;
+  if (
+    endpoint === '/' ||
+    endpoint.includes(':') ||
+    !new URL(BASE_URL + endpoint).href.startsWith(`${BASE_URL}/`)
+  ) {
+    throw ctx.fail(
+      'invalid_endpoint',
+      `Expected a Fiscal Data endpoint path such as /v2/accounting/od/debt_to_penny, or that path under ${BASE_URL}.`,
+      ctx.recoveryFor('invalid_endpoint'),
+    );
+  }
+  return endpoint;
+}
+
+/** Treasury strips a leading "(" and a trailing ")" from each in-list member. Interior ones match. */
+function hasEdgeParenthesis(value: string): boolean {
+  const member = value.trim();
+  return member.startsWith('(') || member.endsWith(')');
 }
 
 type QueryDatasetReason =
@@ -482,15 +678,12 @@ function hasCommaInFilterValues(filters: readonly FilterCondition[]): boolean {
  * values and scalar `eq:null` need no type probe when `fields` omits the column.
  */
 function filterMayNeedDateHandling(filter: FilterCondition): boolean {
-  if (Array.isArray(filter.value)) {
-    return filter.value.some((raw) => {
-      const parsed = normalizeFiscalDate(raw);
-      return !parsed.ok || parsed.normalized;
-    });
-  }
   if (filter.operator === 'eq' && filter.value === 'null') return false;
-  const parsed = normalizeFiscalDate(filter.value);
-  return !parsed.ok || parsed.normalized;
+  const values = Array.isArray(filter.value) ? filter.value : [filter.value];
+  return values.some((raw) => {
+    const parsed = normalizeFiscalDate(raw);
+    return !parsed.ok || parsed.normalized;
+  });
 }
 
 /**
@@ -504,6 +697,7 @@ function validateAndNormalizeDateFilters(
   filters: readonly FilterCondition[],
   dateFields: ReadonlySet<string>,
 ): { changed: boolean; filters: FilterCondition[] } {
+  let changed = false;
   const parseOrFail = (field: string, raw: string) => {
     const parsed = normalizeFiscalDate(raw);
     if (!parsed.ok) {
@@ -511,33 +705,21 @@ function validateAndNormalizeDateFilters(
         endpoint,
         field,
         value: raw,
+        expectedType: 'DATE',
         recovery: { hint: invalidDateRecovery(field) },
       });
     }
-    return parsed;
+    if (parsed.normalized) changed = true;
+    return parsed.value;
   };
 
-  let changed = false;
   const normalized: FilterCondition[] = filters.map((f) => {
     if (!dateFields.has(f.field)) return f;
-
-    if (Array.isArray(f.value)) {
-      let arrayChanged = false;
-      const nextValues = f.value.map((raw) => {
-        const parsed = parseOrFail(f.field, raw);
-        if (parsed.normalized) arrayChanged = true;
-        return parsed.value;
-      });
-      if (!arrayChanged) return f;
-      changed = true;
-      return { ...f, value: nextValues };
-    }
-
     if (f.operator === 'eq' && f.value === 'null') return f;
-    const parsed = parseOrFail(f.field, f.value);
-    if (!parsed.normalized) return f;
-    changed = true;
-    return { ...f, value: parsed.value };
+    const value = Array.isArray(f.value)
+      ? f.value.map((raw) => parseOrFail(f.field, raw))
+      : parseOrFail(f.field, f.value);
+    return { ...f, value };
   });
 
   return { changed, filters: normalized };
@@ -562,13 +744,15 @@ async function fetchPageWithReroute(
     const data = { endpoint };
     const cause = { cause: err };
     switch (reason) {
-      case 'invalid_endpoint':
+      case 'invalid_endpoint': {
+        const hint = replacementNotice(endpoint);
         throw ctx.fail(
           'invalid_endpoint',
           err.message,
-          { ...data, ...ctx.recoveryFor('invalid_endpoint') },
+          { ...data, ...(hint ? { recovery: { hint } } : ctx.recoveryFor('invalid_endpoint')) },
           cause,
         );
+      }
       case 'invalid_field':
         /**
          * The service's hint wins here: the API's legacy 400 names the
@@ -614,19 +798,8 @@ async function fetchPageWithReroute(
         );
       }
       case 'page_out_of_range':
-        throw ctx.fail(
-          'page_out_of_range',
-          err.message,
-          { ...data, ...ctx.recoveryFor('page_out_of_range') },
-          cause,
-        );
       case 'sort_field_not_selected':
-        throw ctx.fail(
-          'sort_field_not_selected',
-          err.message,
-          { ...data, ...ctx.recoveryFor('sort_field_not_selected') },
-          cause,
-        );
+        throw ctx.fail(reason, err.message, { ...data, ...ctx.recoveryFor(reason) }, cause);
     }
     throw err;
   }

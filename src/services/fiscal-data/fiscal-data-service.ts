@@ -70,12 +70,18 @@ const FieldDataTypesSchema = z.object({
 
 /**
  * Upstream `meta.dataTypes` categories whose SQL parsers answer a malformed
- * filter value with `503 text/html`. Non-numeric types (`DATE`, `YEAR`,
- * `QUARTER`, `MONTH`, `DAY`, `STRING`) answer `200` and are never classified
- * as `invalid_filter` on a 503.
+ * filter value with `503 text/html`. DATE parsing varies by endpoint.
  */
 const INTEGER_DATA_TYPES = new Set(['INTEGER', 'CURRENCY0']);
-const DECIMAL_DATA_TYPES = new Set(['CURRENCY', 'NUMBER', 'PERCENTAGE']);
+const DECIMAL_DATA_TYPES = new Set([
+  'CURRENCY',
+  'CURRENCY1',
+  'CURRENCY3',
+  'CURRENCY9',
+  'NUMBER',
+  'PERCENTAGE',
+  'PERCENTAGE_PRECISE',
+]);
 const INTEGER_VALUE_RE = /^\s*[+-]?\d+\s*$/;
 const INT32_MIN = -2_147_483_648n;
 const INT32_MAX = 2_147_483_647n;
@@ -93,6 +99,8 @@ interface PageOptions {
   budgetStart?: number | undefined;
   fields?: string[] | undefined;
   filters?: FilterCondition[] | undefined;
+  /** Query tools can correct unlisted dates before a rejected page is classified. */
+  inspectTypes?: (types: Record<string, string>) => void;
   pageNumber?: number | undefined;
   pageSize?: number | undefined;
   sort?: string | undefined;
@@ -114,8 +122,13 @@ export class FiscalDataService {
           const vals = Array.isArray(f.value) ? f.value : [f.value];
           return `${f.field}:in:(${vals.join(',')})`;
         }
-        const val = Array.isArray(f.value) ? f.value[0] : f.value;
-        return `${f.field}:${f.operator}:${val}`;
+        if (Array.isArray(f.value) && f.value.length > 1) {
+          if (f.operator === 'eq') return `${f.field}:in:(${f.value.join(',')})`;
+          throw validationError(`Filter ${f.field} with ${f.operator} requires one value.`, {
+            reason: 'invalid_filter',
+          });
+        }
+        return `${f.field}:${f.operator}:${f.value}`;
       })
       .join(',');
   }
@@ -253,6 +266,7 @@ export class FiscalDataService {
         endpoint,
         options.filters,
         signal,
+        options.inspectTypes,
       );
       if (classified) return classified;
     }
@@ -320,7 +334,8 @@ export class FiscalDataService {
     if (probe.status === 404) return invalidEndpoint(endpoint);
     if (probe.status !== 200) return probeFailed(endpoint, `HTTP ${probe.status}`);
 
-    const labels = FieldLabelsSchema.safeParse(parseJson(probe.body));
+    const body = parseJson(probe.body);
+    const labels = FieldLabelsSchema.safeParse(body);
     const fields = labels.success ? Object.keys(labels.data.meta.labels) : [];
     if (fields.length === 0) {
       return probeFailed(
@@ -348,6 +363,10 @@ export class FiscalDataService {
           recovery: { hint: SORT_FIELD_NOT_SELECTED_HINT },
         },
       );
+    }
+    if (options.inspectTypes) {
+      const types = FieldDataTypesSchema.safeParse(body);
+      if (types.success) options.inspectTypes(types.data.meta.dataTypes);
     }
     if ((options.pageNumber ?? 1) > 1) {
       return validationError(
@@ -382,6 +401,7 @@ export class FiscalDataService {
     endpoint: string,
     filters: readonly FilterCondition[],
     signal: AbortSignal,
+    inspectTypes: PageOptions['inspectTypes'],
   ): Promise<McpError | undefined> {
     const probeUrl = `${BASE_URL}${endpoint}?${new URLSearchParams({ 'page[size]': '1' })}`;
     let probe: Exchange;
@@ -398,6 +418,7 @@ export class FiscalDataService {
     if (!parsed.success) return;
 
     const { dataTypes } = parsed.data.meta;
+    inspectTypes?.(dataTypes);
     for (const filter of filters) {
       if (!Object.hasOwn(dataTypes, filter.field)) continue;
       const expectedType = dataTypes[filter.field];
@@ -408,15 +429,10 @@ export class FiscalDataService {
         continue;
       }
 
-      const values =
-        filter.operator === 'in'
-          ? Array.isArray(filter.value)
-            ? filter.value
-            : [filter.value]
-          : [Array.isArray(filter.value) ? (filter.value[0] ?? '') : filter.value];
+      const values = Array.isArray(filter.value) ? filter.value : [filter.value];
 
       for (const badValue of values) {
-        if (filter.operator === 'eq' && badValue === 'null') continue;
+        if (filter.operator === 'eq' && values.length === 1 && badValue === 'null') continue;
         if (isValidNumericFilterValue(expectedType, badValue)) continue;
 
         const isIntOverflow =
@@ -454,7 +470,11 @@ export class FiscalDataService {
       params.set('fields', options.fields.join(','));
     }
     if (options.filters?.length) {
-      params.set('filter', this.buildFilterParam(options.filters));
+      // Treasury decodes the filter twice: a bare & then ends it, and a bare + reads as a space.
+      params.set(
+        'filter',
+        this.buildFilterParam(options.filters).replaceAll('&', '%26').replaceAll('+', '%2B'),
+      );
     }
     if (options.sort) {
       params.set('sort', options.sort);

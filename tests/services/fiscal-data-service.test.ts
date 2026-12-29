@@ -233,6 +233,54 @@ describe('FiscalDataService.fetchPage — response classification', () => {
     expect(envelope.meta['total-count']).toBe(1);
   });
 
+  it('keeps ampersands literal in the reported filter and encoded through Treasury’s second parse', async () => {
+    const svc = new FiscalDataService();
+    const filters: FilterCondition[] = [
+      { field: 'country', operator: 'in', value: ['Japan', 'Trinidad & Tobago'] },
+      { field: 'record_date', operator: 'eq', value: '2026-09-30' },
+    ];
+    const fetchMock = upstream(
+      answer(() => jsonOk(envelopeBody([]))),
+      debtLabels,
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    expect(svc.buildFilterParam(filters)).toBe(
+      'country:in:(Japan,Trinidad & Tobago),record_date:eq:2026-09-30',
+    );
+    await svc.fetchPage(createMockContext(), '/v1/accounting/od/rates_of_exchange', { filters });
+    const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
+    expect(url.searchParams.get('filter')).toBe(
+      'country:in:(Japan,Trinidad %26 Tobago),record_date:eq:2026-09-30',
+    );
+  });
+
+  // Treasury decodes the filter twice. A value the caller already escaped keeps matching.
+  it.each([
+    ['Total Surplus (+) or Deficit (-)', 'Total Surplus (%2B) or Deficit (-)'],
+    ['PARC+', 'PARC%2B'],
+    ['5% Treasury Certificates of Indebtedness', '5% Treasury Certificates of Indebtedness'],
+    ['Trinidad %26 Tobago', 'Trinidad %26 Tobago'],
+  ])('sends %s in the form Treasury’s second decode matches', async (value, sent) => {
+    const svc = new FiscalDataService();
+    const fetchMock = upstream(
+      answer(() => jsonOk(envelopeBody([]))),
+      debtLabels,
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const filters: FilterCondition[] = [
+      { field: 'classification_desc', operator: 'eq', value },
+      { field: 'record_date', operator: 'gte', value: '2026-11-30' },
+    ];
+    expect(svc.buildFilterParam(filters)).toBe(
+      `classification_desc:eq:${value},record_date:gte:2026-11-30`,
+    );
+    await svc.fetchPage(createMockContext(), '/v1/accounting/mts/mts_table_5', { filters });
+    const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
+    expect(url.searchParams.get('filter')).toBe(
+      `classification_desc:eq:${sent},record_date:gte:2026-11-30`,
+    );
+  });
+
   it('sends fields, filters, sort, and page params on the query string', async () => {
     const fetchMock = vi.fn((_input: FetchArgs[0], _init?: FetchArgs[1]) =>
       Promise.resolve(jsonOk(envelopeBody([]))),
