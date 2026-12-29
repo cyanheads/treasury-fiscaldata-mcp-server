@@ -33,6 +33,7 @@ import { dataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-que
 import { getDebtTool } from '@/mcp-server/tools/definitions/get-debt.tool.js';
 import { getExchangeRatesTool } from '@/mcp-server/tools/definitions/get-exchange-rates.tool.js';
 import { getInterestRatesTool } from '@/mcp-server/tools/definitions/get-interest-rates.tool.js';
+import { getYieldCurveTool } from '@/mcp-server/tools/definitions/get-yield-curve.tool.js';
 import { listDatasetsTool } from '@/mcp-server/tools/definitions/list-datasets.tool.js';
 import { queryDatasetTool } from '@/mcp-server/tools/definitions/query-dataset.tool.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
@@ -44,6 +45,7 @@ const ALL_TOOLS = [
   { name: 'treasury_query_dataset', def: queryDatasetTool },
   { name: 'treasury_get_debt', def: getDebtTool },
   { name: 'treasury_get_interest_rates', def: getInterestRatesTool },
+  { name: 'treasury_get_yield_curve', def: getYieldCurveTool },
   { name: 'treasury_get_exchange_rates', def: getExchangeRatesTool },
   { name: 'treasury_dataframe_describe', def: dataframeDescribeTool },
   { name: 'treasury_dataframe_query', def: dataframeQueryTool },

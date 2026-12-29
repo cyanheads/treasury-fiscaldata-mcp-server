@@ -13,6 +13,7 @@ import { dataframeQueryTool } from './mcp-server/tools/definitions/dataframe-que
 import { getDebtTool } from './mcp-server/tools/definitions/get-debt.tool.js';
 import { getExchangeRatesTool } from './mcp-server/tools/definitions/get-exchange-rates.tool.js';
 import { getInterestRatesTool } from './mcp-server/tools/definitions/get-interest-rates.tool.js';
+import { getYieldCurveTool } from './mcp-server/tools/definitions/get-yield-curve.tool.js';
 import { listDatasetsTool } from './mcp-server/tools/definitions/list-datasets.tool.js';
 import { queryDatasetTool } from './mcp-server/tools/definitions/query-dataset.tool.js';
 import { initCanvasBridge } from './services/canvas-bridge/canvas-bridge.js';
@@ -35,12 +36,11 @@ const { dataframeDropTool } = await import('./mcp-server/tools/definitions/dataf
  * hand-carried trailing space, and dropping one silently fused two words in the
  * string the model reads.
  */
-const INSTRUCTIONS = `Use the treasury_* tools to query the US Treasury Fiscal Data API — national debt, interest rates, exchange rates, and other fiscal datasets.
-Workflow: treasury_list_datasets to discover endpoint paths and field names for the curated catalog → treasury_query_dataset for any dataset (including endpoints not in the catalog, if you know the path). Convenience tools: treasury_get_debt / treasury_get_interest_rates / treasury_get_exchange_rates.
-For large time-series pulls, pass canvas_id to stage the rows as a df_<id> table — read its column schema with treasury_dataframe_describe, then SQL it via treasury_dataframe_query.
-All API values are strings — including numeric and date fields. Null values appear as the string "null".
-Exchange rates are official Treasury reporting rates (foreign currency units per 1 USD), not market rates.
-Debt records are published on business days since 1993-04-01 (treasury_get_debt mode="date" falls back to the most recent prior record within 7 days). Interest rate records are end-of-month.`;
+const INSTRUCTIONS = `Use treasury_list_datasets to search the bundled US Treasury Fiscal Data directory. Set limit to 10 or less for field names. treasury_query_dataset also accepts unlisted endpoint paths.
+treasury_get_debt covers business days since 1993-04-01 and looks back up to 7 days for a requested date. For monthly average rates on outstanding debt use treasury_get_interest_rates. For daily nominal or real market par yields use treasury_get_yield_curve.
+treasury_get_exchange_rates returns quarterly reporting rates in foreign currency units per USD. Use date to apply an effective-date cutoff and check each row's record_date. Use a series for quarter-end history. These rates are unsuitable for spot FX.
+For SQL, supply canvas_id to request staging. treasury_query_dataset can stage up to five consecutive pages with page_count and limit inline rows with preview. Inspect the returned table name and columns with treasury_dataframe_describe before calling treasury_dataframe_query.
+Treasury values are strings, including dates and numbers. Convert "null" to SQL NULL and cast before arithmetic, numeric comparisons, ORDER BY, MIN or MAX.`;
 
 await createApp({
   name: 'treasury-fiscaldata-mcp-server',
@@ -50,6 +50,7 @@ await createApp({
     queryDatasetTool,
     getDebtTool,
     getInterestRatesTool,
+    getYieldCurveTool,
     getExchangeRatesTool,
     dataframeDescribeTool,
     dataframeQueryTool,
