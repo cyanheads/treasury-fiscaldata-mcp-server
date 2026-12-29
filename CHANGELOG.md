@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-29 · ⚠️ Breaking
+
+Adds treasury_get_yield_curve for daily par yields, searches all 186 Fiscal Data endpoints, stages up to five pages as one table, and honors dates, lists and name spellings that earlier versions ignored. Breaking: conflicting debt dates and endpoints carrying a query string are refused.
+
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-23
 
 Classify numeric 503 filter mismatches immediately, validate and normalize YYYY-MM-DD dates across query tools, fall back within 7 days on non-business debt dates, declare DuckDB refusal reasons in treasury_dataframe_query, and adopt mcp-ts-core ^0.13.27 with opt-in usage reporting.

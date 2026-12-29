@@ -1,6 +1,6 @@
 # treasury-fiscaldata-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 19:37:49
+Generated on: 2026-12-29 17:52:13
 
 ```text
 treasury-fiscaldata-mcp-server/
@@ -29,6 +29,7 @@ treasury-fiscaldata-mcp-server/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
+│   ├── 0.6.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -133,11 +134,11 @@ treasury-fiscaldata-mcp-server/
 │   ├── clean-mcpb.ts
 │   ├── clean.ts
 │   ├── devcheck.ts
+│   ├── generate-catalog.ts
 │   ├── install-otel.ts
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── tree.ts
 │   └── verify-catalog.ts
@@ -162,18 +163,30 @@ treasury-fiscaldata-mcp-server/
 │   │       │   ├── get-debt.tool.ts
 │   │       │   ├── get-exchange-rates.tool.ts
 │   │       │   ├── get-interest-rates.tool.ts
+│   │       │   ├── get-yield-curve.tool.ts
 │   │       │   ├── list-datasets.tool.ts
 │   │       │   └── query-dataset.tool.ts
+│   │       ├── date-mode.ts
 │   │       ├── endpoint-fetcher.ts
-│   │       └── markdown-encoding.ts
+│   │       ├── exchange-selection.ts
+│   │       ├── markdown-encoding.ts
+│   │       ├── name-list.ts
+│   │       ├── published-name.ts
+│   │       └── staging-notice.ts
 │   ├── services/
 │   │   ├── canvas-bridge/
-│   │   │   └── canvas-bridge.ts
-│   │   └── fiscal-data/
-│   │       ├── datasets.ts
-│   │       ├── date-input.ts
-│   │       ├── fiscal-data-service.ts
-│   │       └── types.ts
+│   │   │   ├── canvas-bridge.ts
+│   │   │   └── table-name-key.ts
+│   │   ├── fiscal-data/
+│   │   │   ├── catalog.json
+│   │   │   ├── datasets.ts
+│   │   │   ├── date-input.ts
+│   │   │   ├── debt-coverage.ts
+│   │   │   ├── fiscal-data-service.ts
+│   │   │   ├── superseded-endpoints.ts
+│   │   │   └── types.ts
+│   │   └── yield-curve/
+│   │       └── yield-curve-service.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
@@ -182,7 +195,8 @@ treasury-fiscaldata-mcp-server/
 │   ├── helpers/
 │   │   ├── fiscal-data-upstream.ts
 │   │   ├── markdown-read-back.ts
-│   │   └── node-executable.ts
+│   │   ├── node-executable.ts
+│   │   └── yield-feed.ts
 │   ├── prompts/
 │   ├── resources/
 │   ├── scripts/
@@ -194,16 +208,20 @@ treasury-fiscaldata-mcp-server/
 │   ├── services/
 │   │   ├── canvas-bridge.test.ts
 │   │   ├── date-input.test.ts
-│   │   └── fiscal-data-service.test.ts
+│   │   ├── fiscal-data-service.test.ts
+│   │   └── yield-curve-service.test.ts
 │   └── tools/
 │       ├── dataframe-describe.tool.test.ts
 │       ├── dataframe-drop.tool.test.ts
 │       ├── dataframe-query.tool.test.ts
+│       ├── date-mode.test.ts
 │       ├── get-debt.tool.test.ts
 │       ├── get-exchange-rates.tool.test.ts
 │       ├── get-interest-rates.tool.test.ts
+│       ├── get-yield-curve.tool.test.ts
 │       ├── list-datasets.tool.test.ts
 │       ├── markdown-encoding.test.ts
+│       ├── published-name.test.ts
 │       ├── query-dataset.tool.test.ts
 │       └── wire-contract.test.ts
 ├── .dockerignore
