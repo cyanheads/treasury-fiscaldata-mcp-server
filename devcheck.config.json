@@ -1,6 +1,6 @@
 {
   "outdated": {
-    "allowlist": []
+    "allowlist": ["@opentelemetry/api"]
   },
   "packaging": {
     "pluginManifests": true
