@@ -119,10 +119,27 @@ describe('listDatasetsTool', () => {
     ['treasuries', 'treasury_securities_auctions_v2'],
     ['customs duty', 'mts_table_4'],
     ['Treasury’s cash balance', 'operating_cash_balance'],
+    ['securiti', 'treasury_securities_auctions_v2'],
+    ['serie', 'savings_bonds_report'],
   ])('finds %s through both surfaces', async (search, path) => {
     const r = await runToolContract(listDatasetsTool, { search, limit: DATASETS.length });
     expect(JSON.stringify(r.structuredContent)).toContain(`/${path}"`);
     expect(JSON.stringify(r.content)).toContain(`/${path}`);
+  });
+
+  it.each(['долг', '国債', '???'])('matches nothing for %s, which holds no word', async (search) => {
+    const r = await runToolContract(listDatasetsTool, { search });
+    expect(r.structuredContent).toMatchObject({
+      datasets: [],
+      total: 0,
+      notice: expect.stringContaining('broader words'),
+    });
+    expect(JSON.stringify(r.content)).toContain('No matching datasets');
+  });
+
+  it('reads a blank search as no search', async () => {
+    const r = await runToolContract(listDatasetsTool, { search: '  ' });
+    expect(r.structuredContent).toMatchObject({ total: DATASETS.length });
   });
 
   it.each([

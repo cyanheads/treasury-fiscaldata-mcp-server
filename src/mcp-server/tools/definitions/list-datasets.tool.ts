@@ -28,7 +28,12 @@ function singular(word: string) {
 
 function words(value: string) {
   const text = value.toLowerCase().replace(/['’]s\b/g, '');
-  return (text.match(/[a-z0-9]+/g) ?? []).map(singular);
+  return text.match(/[a-z0-9]+/g) ?? [];
+}
+
+/** Keep each published word beside its singular, since "securiti" starts "securities" but not "security". */
+function indexed(value: string) {
+  return words(value).flatMap((word) => [word, singular(word)]);
 }
 
 /** Publications a path abbreviates and its table name leaves out. */
@@ -42,12 +47,12 @@ const publications = new Map([
 // Index only bundled text. Caller-supplied words are never cached.
 const index = DATASETS.map((dataset) => {
   const publication = publications.get(dataset.endpoint.split('/')[3] ?? '') ?? '';
-  const title = words(`${dataset.name} ${dataset.endpoint} ${publication}`);
+  const title = indexed(`${dataset.name} ${dataset.endpoint} ${publication}`);
   const terms = [
     ...new Set([
       ...title,
-      ...words(dataset.description),
-      ...dataset.fields.flatMap((f) => words(`${f.name} ${f.label}`)),
+      ...indexed(dataset.description),
+      ...dataset.fields.flatMap((f) => indexed(`${f.name} ${f.label}`)),
     ]),
   ];
   return { dataset, title, terms };
@@ -151,13 +156,15 @@ export const listDatasetsTool = tool('treasury_list_datasets', {
   }),
 
   handler(input, ctx) {
-    const needles = [...new Set(words(input.search ?? ''))];
+    const needles = [...new Set(words(input.search ?? '').map(singular))];
+    // Text in another script yields no word to look for. It matches nothing, not everything.
+    const unsearchable = Boolean(input.search?.trim()) && !needles.length;
     const curated = [];
     const primary = [];
     const other = [];
     for (const { dataset, title, terms } of index) {
       if (input.category && input.category !== dataset.category) continue;
-      if (!matches(needles, terms)) continue;
+      if (unsearchable || !matches(needles, terms)) continue;
       if (isCurated(dataset.endpoint)) curated.push(dataset);
       else if (matches(needles, title)) primary.push(dataset);
       else other.push(dataset);
