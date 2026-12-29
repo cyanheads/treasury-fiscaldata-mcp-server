@@ -8,16 +8,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { fiscalDates, resolveDateMode } from '@/mcp-server/tools/date-mode.js';
 import { createEndpointFetcher, type PageOptions } from '@/mcp-server/tools/endpoint-fetcher.js';
 import { markdownValue, quotedNotice } from '@/mcp-server/tools/markdown-encoding.js';
+import { stagingNotice } from '@/mcp-server/tools/staging-notice.js';
 import { getCanvasBridge, maybeRegisterDataframe } from '@/services/canvas-bridge/canvas-bridge.js';
-import {
-  invalidDateMessage,
-  invalidDateRecovery,
-  normalizeFiscalDate,
-  subtractDays,
-  todayEasternDate,
-} from '@/services/fiscal-data/date-input.js';
+import { subtractDays, todayEasternDate } from '@/services/fiscal-data/date-input.js';
+import { DEBT_COVERAGE } from '@/services/fiscal-data/debt-coverage.js';
 
 const DEBT_ENDPOINT = '/v2/accounting/od/debt_to_penny';
 const DEBT_FIELDS = [
@@ -64,8 +61,7 @@ function usd(amount: string): string {
 
 export const getDebtTool = tool('treasury_get_debt', {
   title: 'Get National Debt',
-  description:
-    'Fetch national debt (Debt to the Penny) — total public debt outstanding broken into publicly-held debt and intragovernmental holdings. Three modes: "latest" returns the most recent business day\'s record; "date" returns the record for a specific date — or, on a weekend, holiday, or unpublished day, the most recent prior record within 7 days (refuses future dates in US Eastern time); "series" returns a date range, staging the full result as a DataCanvas table when canvas_id is set or the range matches more than 500 rows — read the table\'s column schema with treasury_dataframe_describe, then run SQL over it with treasury_dataframe_query. Records go back to 1993-04-01.',
+  description: `Fetch national debt (Debt to the Penny) — total public debt outstanding broken into publicly-held debt and intragovernmental holdings. Three modes: "latest" returns the most recent business day's record; "date" returns the record for a specific date — or, on a weekend, holiday, or unpublished day, the most recent prior record within 7 days (refuses future dates in US Eastern time); "series" returns a date range, staging the full result as a DataCanvas table when canvas_id is set or the range matches more than 500 rows — read the table's column schema with treasury_dataframe_describe, then run SQL over it with treasury_dataframe_query. Records go back to 1993-04-01. ${DEBT_COVERAGE}`,
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   enrichment: {
@@ -90,12 +86,13 @@ export const getDebtTool = tool('treasury_get_debt', {
       code: JsonRpcErrorCode.NotFound,
       when: 'No debt record exists on or within 7 days prior to the requested date (before 1993-04-01 or an empty gap), the requested date is after today in US Eastern time, or date was omitted in mode=date',
       recovery:
-        'Fiscal Data records debt on business days from 1993-04-01 onward, and mode=date looks back up to 7 days for the most recent prior record. Pass a date on or after 1993-04-01 and no later than today (US Eastern), or use mode=latest.',
+        'Fiscal Data records debt on business days from 1993-04-01 onward, and mode=date looks back up to 7 days for the most recent prior record. Pass a date on or after 1993-04-01 and no later than today (US Eastern), or use mode=latest without dates.',
     },
     {
       reason: 'invalid_filter',
+      thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'date, start_date, or end_date is not a valid calendar date in YYYY-MM-DD format, or contains a comma (which the API would read as another filter condition) — refused before any request',
+      when: 'Date inputs conflict with the selected mode or each other, or date, start_date, or end_date is not a valid calendar date in YYYY-MM-DD format, or contains a comma (which the API would read as another filter condition) — refused before any request',
       recovery:
         'Send date, start_date, and end_date as plain YYYY-MM-DD dates (e.g. 2026-05-28); no filter value can carry a comma.',
     },
@@ -113,7 +110,7 @@ export const getDebtTool = tool('treasury_get_debt', {
       .enum(['latest', 'date', 'series'])
       .default('latest')
       .describe(
-        '"latest" returns the most recent day\'s record. "date" returns the record for a specific date. "series" returns a date range — use with start_date and end_date.',
+        '"latest" returns the newest record. Supplying date selects "date", and either start_date or end_date selects "series". Do not mix point dates and ranges.',
       ),
     date: z
       .string()
@@ -150,11 +147,13 @@ export const getDebtTool = tool('treasury_get_debt', {
       ),
     debt_held_public: z
       .string()
-      .describe('Debt held by the public (external creditors, Fed, foreign governments) in USD.'),
+      .describe(
+        `Debt held by the public (external creditors, Fed, foreign governments) in USD. ${DEBT_COVERAGE}`,
+      ),
     intragovernmental_holdings: z
       .string()
       .describe(
-        'Intragovernmental holdings (debt owed to federal trust funds, Social Security, etc.) in USD.',
+        `Intragovernmental holdings (debt owed to federal trust funds, Social Security, etc.) in USD. ${DEBT_COVERAGE}`,
       ),
     series: z
       .array(
@@ -162,8 +161,12 @@ export const getDebtTool = tool('treasury_get_debt', {
           .object({
             record_date: z.string().describe('Date of this record (YYYY-MM-DD).'),
             total_debt: z.string().describe('Total public debt outstanding in USD.'),
-            debt_held_public: z.string().describe('Debt held by the public in USD.'),
-            intragovernmental_holdings: z.string().describe('Intragovernmental holdings in USD.'),
+            debt_held_public: z
+              .string()
+              .describe(`Debt held by the public in USD. ${DEBT_COVERAGE}`),
+            intragovernmental_holdings: z
+              .string()
+              .describe(`Intragovernmental holdings in USD. ${DEBT_COVERAGE}`),
           })
           .describe('One daily debt record.'),
       )
@@ -193,28 +196,8 @@ export const getDebtTool = tool('treasury_get_debt', {
   }),
 
   async handler(input, ctx) {
-    const resolveDate = (
-      raw: string | undefined,
-      param: 'date' | 'start_date' | 'end_date',
-    ): string | undefined => {
-      if (!raw?.trim()) return undefined;
-      // Let comma-containing values reach the endpoint fetcher's comma refusal unchanged.
-      if (raw.includes(',')) return raw;
-      const parsed = normalizeFiscalDate(raw);
-      if (!parsed.ok) {
-        throw ctx.fail('invalid_filter', invalidDateMessage(param, raw), {
-          endpoint: DEBT_ENDPOINT,
-          input: param,
-          value: raw,
-          recovery: { hint: invalidDateRecovery(param) },
-        });
-      }
-      return parsed.value;
-    };
-
-    const startDate =
-      input.mode === 'series' ? resolveDate(input.start_date, 'start_date') : undefined;
-    const endDate = input.mode === 'series' ? resolveDate(input.end_date, 'end_date') : undefined;
+    const { mode, notices: segments } = resolveDateMode(input, ctx);
+    const { date: requestedDate, startDate, endDate } = fiscalDates(input, ctx, DEBT_ENDPOINT);
 
     // Every filter is on record_date; mode=date sends date, mode=series start_date (gte) and end_date (lte).
     const fetchDebt = createEndpointFetcher({
@@ -223,10 +206,10 @@ export const getDebtTool = tool('treasury_get_debt', {
       budgetStart: Date.now(),
       reads: DEBT_FIELDS,
       inputFor: (_field, value) =>
-        input.mode === 'date' ? 'date' : value === startDate ? 'start_date' : 'end_date',
+        mode === 'date' ? 'date' : value === startDate ? 'start_date' : 'end_date',
     });
 
-    if (input.mode === 'latest') {
+    if (mode === 'latest') {
       const envelope = await fetchDebt({
         fields: DEBT_FIELDS,
         sort: '-record_date',
@@ -236,6 +219,7 @@ export const getDebtTool = tool('treasury_get_debt', {
       if (!row || envelope.meta['total-count'] === 0) {
         throw ctx.fail('no_data_for_date', 'No debt records found.');
       }
+      if (segments.length) ctx.enrich.notice(segments.join(' '));
       return {
         record_date: row['record_date'] ?? '',
         total_debt: row['tot_pub_debt_out_amt'] ?? '',
@@ -244,8 +228,7 @@ export const getDebtTool = tool('treasury_get_debt', {
       };
     }
 
-    if (input.mode === 'date') {
-      const requestedDate = resolveDate(input.date, 'date');
+    if (mode === 'date') {
       if (!requestedDate) {
         /**
          * Nothing was looked up, so the contract's date-window guidance would
@@ -275,7 +258,7 @@ export const getDebtTool = tool('treasury_get_debt', {
             {
               date: requestedDate,
               recovery: {
-                hint: 'Pass a date on or before today (US Eastern), or use mode=latest for the most recent published record.',
+                hint: 'Pass a date on or before today (US Eastern), or use mode=latest without dates for the most recent published record.',
               },
             },
           );
@@ -301,10 +284,11 @@ export const getDebtTool = tool('treasury_get_debt', {
       }
       const servedDate = row['record_date'] ?? '';
       if (servedDate && servedDate !== requestedDate) {
-        ctx.enrich.notice(
+        segments.push(
           `No debt record exists for ${requestedDate}; returning the most recent prior record from ${servedDate}.`,
         );
       }
+      if (segments.length) ctx.enrich.notice(segments.join(' '));
       return {
         record_date: servedDate,
         total_debt: row['tot_pub_debt_out_amt'] ?? '',
@@ -357,7 +341,7 @@ export const getDebtTool = tool('treasury_get_debt', {
       ? await maybeRegisterDataframe(ctx, getCanvasBridge(), rows, {
           rows,
           sourceTool: 'treasury_get_debt',
-          queryParams: { mode: input.mode, start_date: startDate, end_date: endDate },
+          queryParams: { mode, start_date: startDate, end_date: endDate },
           truncated: incomplete,
           ...(incomplete && { maxRows: SERIES_MAX_ROWS }),
         })
@@ -386,11 +370,10 @@ export const getDebtTool = tool('treasury_get_debt', {
      * tools attached.
      */
     const previewIsShort = preview.length < retrievedRecords;
-    const segments: string[] = [];
 
     if (retrievedRecords === 0) {
       segments.push(
-        'No debt records matched the requested range. Debt to the Penny is recorded on business days only — widen start_date/end_date, or use mode=latest for the most recent record.',
+        'No debt records matched the requested range. Debt to the Penny is recorded on business days only — widen start_date/end_date, or use mode=latest without dates for the most recent record.',
       );
     } else {
       if (previewIsShort) {
@@ -405,9 +388,7 @@ export const getDebtTool = tool('treasury_get_debt', {
        * missing rows.
        */
       if (canvasId) {
-        segments.push(
-          `The full retrieved set (${retrievedRecords} rows) is staged as table "${canvasId}". Read its column schema with treasury_dataframe_describe, then query it with treasury_dataframe_query — every column is VARCHAR, so CAST to DECIMAL or DATE for arithmetic.`,
-        );
+        segments.push(stagingNotice(canvasId, retrievedRecords));
       } else if (shouldSpill) {
         segments.push(
           'The retrieved set could not be staged — DataCanvas requires CANVAS_PROVIDER_TYPE=duckdb on the server. Narrow start_date/end_date to bring the range inline.',

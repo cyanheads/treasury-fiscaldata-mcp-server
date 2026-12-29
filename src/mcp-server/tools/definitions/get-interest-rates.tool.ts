@@ -7,18 +7,16 @@
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
+import { fiscalDates, resolveDateMode } from '@/mcp-server/tools/date-mode.js';
 import {
   createEndpointFetcher,
   type EndpointFetcher,
   type PageOptions,
 } from '@/mcp-server/tools/endpoint-fetcher.js';
 import { markdownValue, quotedNotice } from '@/mcp-server/tools/markdown-encoding.js';
+import { publishedName } from '@/mcp-server/tools/published-name.js';
+import { stagingNotice } from '@/mcp-server/tools/staging-notice.js';
 import { getCanvasBridge, maybeRegisterDataframe } from '@/services/canvas-bridge/canvas-bridge.js';
-import {
-  invalidDateMessage,
-  invalidDateRecovery,
-  normalizeFiscalDate,
-} from '@/services/fiscal-data/date-input.js';
 
 const RATES_ENDPOINT = '/v2/accounting/od/avg_interest_rates';
 
@@ -72,22 +70,6 @@ async function securityTypeSpan(
   };
 }
 
-/** The security types the most recently published month carries. */
-async function currentSecurityTypes(
-  fetchRates: EndpointFetcher,
-): Promise<{ asOf: string; types: string[] }> {
-  const page = await fetchRates({
-    fields: ['record_date', 'security_desc'],
-    sort: '-record_date',
-    pageSize: LATEST_PAGE_SIZE,
-  });
-  const asOf = page.data[0]?.['record_date'] ?? '';
-  const types = [
-    ...new Set(page.data.filter((r) => r['record_date'] === asOf).map((r) => r['security_desc'])),
-  ].filter((desc): desc is string => Boolean(desc));
-  return { asOf, types };
-}
-
 /**
  * Why a request could not be answered, when the failure is the upstream's
  * availability — its budget ran out, or the API was down — rather than
@@ -104,84 +86,74 @@ function unavailableBecause(error: unknown): string | undefined {
   return;
 }
 
-/**
- * Guidance for a query that matched nothing, read off the data rather than a
- * vocabulary written down here. Which security types Treasury publishes is not
- * fixed — Foreign Series was published through March 2026, Special Purpose
- * Vehicle first appeared in 2020 — so a list compiled at authoring time is
- * wrong the moment upstream moves, and being right about it is the whole
- * service this notice performs.
- */
-async function emptyResultGuidance(
+/** Resolve a missed name only after checking whether it exists outside the requested range. */
+async function securityLookup(
   ctx: Context,
   fetchRates: EndpointFetcher,
-  query: { mode: 'latest' | 'series'; securityType: string; hasDateRange: boolean },
-): Promise<string> {
-  const { mode, securityType, hasDateRange } = query;
-
-  if (!securityType) {
-    return mode === 'series'
-      ? 'No interest rate records found in that date range. Records are end-of-month — widen start_date/end_date to cover a month end.'
-      : 'No interest rate records found.';
-  }
-
-  /**
-   * A real security type may simply not have been published across the months
-   * requested. The probe is unbounded by date, so it separates that from a name
-   * the dataset has never held — and the span it returns is what makes "widen
-   * the range" actionable.
-   *
-   * The condition is a range having been sent, not the mode. Latest mode sends
-   * none; so does a series given neither bound, and there the main fetch has
-   * already run this exact unbounded filter and matched nothing — the probe
-   * would re-ask a question upstream just answered, and an empty match has no
-   * dates to report back.
-   */
+  securityType: string,
+  hasDateRange: boolean,
+) {
   if (hasDateRange) {
     const span = await securityTypeSpan(fetchRates, securityType);
-    if (span) {
-      return `No records for security_type="${securityType}" in that date range. That type has ${span.records} records, running ${span.oldest} to ${span.newest} (end-of-month) — widen start_date/end_date to cover it.`;
-    }
+    if (span)
+      return {
+        notice: `No records for security_type="${securityType}" in that date range. That type has ${span.records} records, running ${span.oldest} to ${span.newest} (end-of-month) — widen start_date/end_date to cover it.`,
+      };
   }
-
-  const segments = [
-    `No records for security_type="${securityType}" — no record in this dataset carries that name.`,
-  ];
-
-  /**
-   * The listing is the one request here that settles nothing: the answer — an
-   * empty match — and the verdict on the name are already in hand, and it only
-   * adds the names on offer. An upstream that is down or out of budget costs
-   * that list, not the answer. Any other failure, and the caller's own
-   * cancellation, still end the call.
-   */
-  let listing: { asOf: string; types: string[] };
+  const missing = `No records for security_type="${securityType}" — no record in this dataset carries that name.`;
+  let listing: Awaited<ReturnType<EndpointFetcher>>;
   try {
-    listing = await currentSecurityTypes(fetchRates);
+    listing = await fetchRates({
+      fields: ['record_date', 'security_desc', 'security_type_desc'],
+      sort: '-record_date',
+      pageSize: SERIES_PAGE_SIZE,
+    });
   } catch (error) {
     const because = ctx.signal.aborted ? undefined : unavailableBecause(error);
     if (!because) throw error;
-    ctx.log.warning('Security-type listing failed; answering without it', { because });
-    segments.push(
-      `The security types the most recent month carries could not be fetched — ${because}. Call treasury_get_interest_rates with mode=latest and no security_type to list them.`,
-    );
-    return segments.join(' ');
+    return {
+      notice: `${missing} The security types the most recent month carries could not be fetched — ${because}. Call treasury_get_interest_rates with mode=latest and no dates or security_type to list them.`,
+    };
   }
-
-  const { asOf, types } = listing;
-  if (types.length > 0) {
-    segments.push(`Security types in the most recent month (${asOf}): ${types.join(', ')}.`);
-    segments.push(
-      'Types Treasury no longer publishes are absent from that list and still reachable — filtering on one returns its last published month.',
-    );
+  const rows = listing.data;
+  if (rows.length < listing.meta['total-count'])
+    return {
+      notice: `${missing} The historical name list was incomplete, so use the exact published spelling.`,
+    };
+  const names = new Set<string>();
+  const categories = new Set<string>();
+  const current = new Set<string>();
+  const asOf = rows[0]?.record_date;
+  for (const row of rows) {
+    if (row.security_desc) {
+      names.add(row.security_desc);
+      if (row.record_date === asOf) current.add(row.security_desc);
+    }
+    if (row.security_type_desc) categories.add(row.security_type_desc);
   }
-  return segments.join(' ');
+  const { match, suggestions } = publishedName(
+    securityType,
+    new Set([...names, ...categories]),
+    true,
+  );
+  if (match) {
+    const field = names.has(match) ? 'security_desc' : 'security_type_desc';
+    const dates = rows.filter((r) => r[field] === match).map((r) => r.record_date);
+    return { match, field, oldest: dates.at(-1), newest: dates[0] };
+  }
+  const notices = [missing];
+  if (suggestions.length) notices.push(`Check the published names: ${suggestions.join(', ')}.`);
+  if (current.size)
+    notices.push(
+      `Security types in the most recent month (${asOf}): ${[...current].join(', ')}. Types Treasury no longer publishes are absent from that list and still reachable — filtering on one returns its last published month.`,
+    );
+  return { notice: notices.join(' ') };
 }
 
 export const getInterestRatesTool = tool('treasury_get_interest_rates', {
   title: 'Get Treasury Interest Rates',
   description:
-    'Average interest rates Treasury pays on its outstanding securities by security type. Answers "what is the government\'s cost of borrowing?" Covers every type Treasury reports — marketable issues, non-marketable series, and the aggregate totals — and which types it reports changes over the years, so omit security_type to see the ones a given period carries. Rates are percentages, not basis points. Updated monthly (end-of-month records). Mode "latest" returns the most recent month\'s rates for all or one security type; "series" returns a time history, staging the result as a DataCanvas table when canvas_id is set or the range matches more than 200 rows — read the table\'s column schema with treasury_dataframe_describe, then run SQL over it with treasury_dataframe_query.',
+    'Average interest rates Treasury pays on its outstanding securities by security type. Use treasury_get_yield_curve for market par yields. Answers "what is the government\'s cost of borrowing?" Covers every type Treasury reports — marketable issues, non-marketable series, and the aggregate totals — and which types it reports changes over the years, so omit security_type to see the ones a given period carries. Rates are percentages, not basis points. Updated monthly (end-of-month records). Mode "latest" returns the most recent month\'s rates for all or one security type; "series" returns a time history, staging the result as a DataCanvas table when canvas_id is set or the range matches more than 200 rows — read the table\'s column schema with treasury_dataframe_describe, then run SQL over it with treasury_dataframe_query.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   enrichment: {
@@ -203,6 +175,7 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
   errors: [
     {
       reason: 'invalid_filter',
+      thrownBy: 'service',
       code: JsonRpcErrorCode.ValidationError,
       when: 'security_type, start_date, or end_date contains a comma (which the API would read as another filter condition), or start_date/end_date is not a valid calendar date in YYYY-MM-DD format — refused before any request',
       recovery:
@@ -221,12 +194,12 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
     mode: z
       .enum(['latest', 'series'])
       .default('latest')
-      .describe('"latest" returns the most recent month\'s rates. "series" returns a time range.'),
+      .describe('"latest" returns the newest month. Supplying either date bound selects "series".'),
     security_type: z
       .string()
       .optional()
       .describe(
-        'Filter to one security type, matched exactly against the security_desc field — full case and punctuation, as in "Treasury Inflation-Protected Securities (TIPS)". Omit for every type in the period, which is how to read the set of types on offer; the response names them when a filter matches nothing.',
+        'Filter by published security_desc, parenthetical abbreviation (TIPS, FRN), or security_type_desc category (e.g., Marketable). Exact names take priority. A unique spelling match is disclosed. Omit for all types.',
       ),
     start_date: z
       .string()
@@ -283,30 +256,10 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
   }),
 
   async handler(input, ctx) {
-    const securityType = input.security_type?.trim() ?? '';
+    const { mode, notices: segments } = resolveDateMode(input, ctx);
+    let securityType = input.security_type?.trim() ?? '';
 
-    const resolveDate = (
-      raw: string | undefined,
-      param: 'start_date' | 'end_date',
-    ): string | undefined => {
-      if (!raw?.trim()) return undefined;
-      // Let comma-containing values reach the endpoint fetcher's comma refusal unchanged.
-      if (raw.includes(',')) return raw;
-      const parsed = normalizeFiscalDate(raw);
-      if (!parsed.ok) {
-        throw ctx.fail('invalid_filter', invalidDateMessage(param, raw), {
-          endpoint: RATES_ENDPOINT,
-          input: param,
-          value: raw,
-          recovery: { hint: invalidDateRecovery(param) },
-        });
-      }
-      return parsed.value;
-    };
-
-    const startDate =
-      input.mode === 'series' ? resolveDate(input.start_date, 'start_date') : undefined;
-    const endDate = input.mode === 'series' ? resolveDate(input.end_date, 'end_date') : undefined;
+    const { startDate, endDate } = fiscalDates(input, ctx, RATES_ENDPOINT);
 
     // security_desc carries security_type; record_date carries start_date (gte) and end_date (lte).
     const fetchRates = createEndpointFetcher({
@@ -324,16 +277,16 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
 
     const ratesOpts: PageOptions = {
       sort: '-record_date',
-      pageSize: input.mode === 'latest' ? LATEST_PAGE_SIZE : SERIES_PAGE_SIZE,
+      pageSize: mode === 'latest' ? LATEST_PAGE_SIZE : SERIES_PAGE_SIZE,
     };
 
     if (securityType) {
       ratesOpts.filters = [{ field: 'security_desc', operator: 'eq', value: securityType }];
     }
 
-    const hasDateRange = input.mode === 'series' && Boolean(startDate || endDate);
+    const hasDateRange = mode === 'series' && Boolean(startDate || endDate);
 
-    if (input.mode === 'series') {
+    if (mode === 'series') {
       const seriesFilters = ratesOpts.filters ? [...ratesOpts.filters] : [];
       if (startDate) {
         seriesFilters.push({ field: 'record_date', operator: 'gte', value: startDate });
@@ -344,48 +297,56 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
       if (seriesFilters.length) ratesOpts.filters = seriesFilters;
     }
 
-    const envelope = await fetchRates(ratesOpts);
-
+    let envelope = await fetchRates(ratesOpts);
+    if (!envelope.meta['total-count'] && securityType) {
+      const lookup = await securityLookup(ctx, fetchRates, securityType, hasDateRange);
+      if (lookup.match) {
+        securityType = lookup.match;
+        segments.push(
+          `Resolved security_type "${input.security_type}" to ${lookup.field} "${securityType}".`,
+        );
+        envelope = await fetchRates({
+          ...ratesOpts,
+          filters: [
+            { field: lookup.field, operator: 'eq', value: securityType },
+            ...(ratesOpts.filters?.slice(1) ?? []),
+          ],
+        });
+        if (!envelope.meta['total-count'])
+          segments.push(
+            `No records matched. Published dates for ${securityType} run from ${lookup.oldest} to ${lookup.newest} (end-of-month). Widen start_date/end_date to cover that span.`,
+          );
+      } else if (lookup.notice) segments.push(lookup.notice);
+    }
     const totalRecords = envelope.meta['total-count'];
-
-    if (totalRecords === 0) {
-      /**
-       * Name only the constraint that was actually the problem. A date range is
-       * sent in series mode alone, and a security type that does hold records
-       * elsewhere in the dataset is not the suspect when a range is also in
-       * play — blaming either one blind sends the caller to check something
-       * that was never wrong.
-       */
-      ctx.enrich.notice(
-        await emptyResultGuidance(ctx, fetchRates, {
-          mode: input.mode,
-          securityType,
-          hasDateRange,
-        }),
-      );
-      return {
-        as_of_date: '',
-        rates: [],
-        total_records: 0,
-      };
+    if (!totalRecords) {
+      if (!securityType)
+        segments.push(
+          mode === 'series'
+            ? 'No interest rate records found in that date range. Records are end-of-month — widen start_date/end_date to cover a month end.'
+            : 'No interest rate records found.',
+        );
+      ctx.enrich.notice(segments.join(' '));
+      return { as_of_date: '', rates: [], total_records: 0 };
     }
 
     // For latest mode, scope to the most-recent record_date only
     let rows = envelope.data;
     const asOfDate = rows[0]?.['record_date'] ?? '';
 
-    if (input.mode === 'latest' && asOfDate) {
+    if (mode === 'latest' && asOfDate) {
       rows = rows.filter((r) => r['record_date'] === asOfDate);
     }
 
     ctx.log.info('Interest rates fetched', {
-      mode: input.mode,
+      mode,
       asOfDate,
       rows: rows.length,
       totalRecords,
     });
 
-    const mapped = rows.map((r) => ({
+    const inline = mode === 'series' ? rows.slice(0, SERIES_PREVIEW_LIMIT) : rows;
+    const preview = inline.map((r) => ({
       record_date: r['record_date'] ?? '',
       security_type: r['security_type_desc'] ?? '',
       security_desc: r['security_desc'] ?? '',
@@ -394,7 +355,7 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
 
     // Spill to canvas when canvas_id provided or series > 200 rows
     const shouldSpill =
-      input.mode === 'series' &&
+      mode === 'series' &&
       ((input.canvas_id !== undefined && input.canvas_id !== '') || totalRecords > 200);
 
     const { canvasId, canvasExpiresAt } = shouldSpill
@@ -402,7 +363,7 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
           rows: envelope.data,
           sourceTool: 'treasury_get_interest_rates',
           queryParams: {
-            mode: input.mode,
+            mode,
             security_type: securityType || undefined,
             start_date: startDate,
             end_date: endDate,
@@ -419,17 +380,15 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
      *
      * A month is bounded (17 rows at its widest), so mode=latest returns whole.
      */
-    const preview = input.mode === 'series' ? mapped.slice(0, SERIES_PREVIEW_LIMIT) : mapped;
-    const previewIsShort = preview.length < mapped.length;
+    const previewIsShort = preview.length < rows.length;
 
     /**
      * Both disclosures write the same `notice` key, so they are composed into
      * one string — `ctx.enrich.notice`, and the `notice` that
      * `ctx.enrich.truncated` writes, are last-wins.
      */
-    const segments: string[] = [];
     if (previewIsShort) {
-      segments.push(`Showing ${preview.length} of ${mapped.length} retrieved rows inline.`);
+      segments.push(`Showing ${preview.length} of ${rows.length} retrieved rows inline.`);
     }
     /**
      * Three states, not two: staging can be un-attempted, attempted and staged,
@@ -441,9 +400,7 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
      * named next to it.
      */
     if (canvasId) {
-      segments.push(
-        `The full retrieved set (${mapped.length} rows) is staged as table "${canvasId}". Read its column schema with treasury_dataframe_describe, then query it with treasury_dataframe_query — every column is VARCHAR, so CAST to DECIMAL or DATE for arithmetic.`,
-      );
+      segments.push(stagingNotice(canvasId, rows.length));
     } else if (shouldSpill) {
       segments.push(
         'The retrieved set could not be staged — DataCanvas requires CANVAS_PROVIDER_TYPE=duckdb on the server. Narrow start_date/end_date or filter security_type to bring the range inline.',
@@ -466,7 +423,7 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
     return {
       as_of_date: asOfDate,
       rates: preview,
-      total_records: input.mode === 'latest' ? rows.length : totalRecords,
+      total_records: mode === 'latest' ? rows.length : totalRecords,
       ...(canvasId !== undefined && { canvas_id: canvasId }),
       ...(canvasExpiresAt !== undefined && { canvas_expires_at: canvasExpiresAt }),
     };
@@ -474,7 +431,7 @@ export const getInterestRatesTool = tool('treasury_get_interest_rates', {
 
   format: (result) => {
     const lines: string[] = [];
-    lines.push(`**As of:** ${markdownValue(result.as_of_date)}`);
+    if (result.as_of_date) lines.push(`**As of:** ${markdownValue(result.as_of_date)}`);
     /**
      * Keyed on the arithmetic, not on a canvas being present — a preview is
      * short whether or not anything absorbed the rows it left out.

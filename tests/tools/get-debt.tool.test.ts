@@ -39,6 +39,22 @@ import { getDebtTool } from '@/mcp-server/tools/definitions/get-debt.tool.js';
 import { maybeRegisterDataframe } from '@/services/canvas-bridge/canvas-bridge.js';
 import { getFiscalDataService } from '@/services/fiscal-data/fiscal-data-service.js';
 
+it('describes historical split coverage in the tool and every amount affected', () => {
+  const output = getDebtTool.output.shape;
+  const series = output.series.unwrap().element.shape;
+  for (const description of [
+    getDebtTool.description,
+    output.debt_held_public.description,
+    output.intragovernmental_holdings.description,
+    series.debt_held_public.description,
+    series.intragovernmental_holdings.description,
+  ]) {
+    expect(description).toContain('1997-09-30');
+    expect(description).toContain('2005-03-30');
+    expect(description).toContain('"null"');
+  }
+});
+
 const DEBT_ENDPOINT = '/v2/accounting/od/debt_to_penny';
 /** Upstream page size the series fetch requests — the API's documented ceiling. */
 const SERIES_PAGE_SIZE = 10_000;
@@ -163,6 +179,29 @@ describe('getDebtTool', () => {
     vi.mocked(getFiscalDataService).mockReturnValue({
       fetchPage: vi.fn().mockResolvedValue(makeDebtEnvelope([SAMPLE_ROW])),
     } as unknown as ReturnType<typeof getFiscalDataService>);
+  });
+
+  it('infers a date and retains both fallback and canvas guidance', async () => {
+    const reply = await runToolContract(getDebtTool, { date: '2026-5-29', canvas_id: 'stage' });
+    expect(reply.structuredContent).toMatchObject({
+      record_date: '2026-05-28',
+      notice: expect.stringContaining('mode=date'),
+    });
+    const text = contentText(reply.content);
+    expect(text).toContain('2026-05-29');
+    expect(text).toContain('canvas_id');
+  });
+
+  it('rejects a point date and a range together before I/O', async () => {
+    const reply = await runToolContract(getDebtTool, {
+      date: '2026-05-29',
+      start_date: '2026-05-01',
+    });
+    expect(reply.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_filter' } },
+    });
+    expect(contentText(reply.content)).toContain('start_date');
+    expect(getFiscalDataService().fetchPage).not.toHaveBeenCalled();
   });
 
   it('returns latest debt record', async () => {
@@ -1472,6 +1511,20 @@ describe('mode=date non-business-day fallback and future-date guard (#38)', () =
       expect(text).toContain('mode=latest');
     },
   );
+
+  // A date sent with mode=latest still selects a date, so the way back to the newest record drops it.
+  it.each([
+    ['a future date', { date: '2099-01-01' }],
+    ['a date before the first record', { date: '1990-01-01' }],
+    ['an empty range', { start_date: '2026-01-03', end_date: '2026-01-04' }],
+  ])('sends the caller to mode=latest without dates after %s', async (_label, input) => {
+    vi.mocked(getFiscalDataService).mockReturnValue({
+      fetchPage: vi.fn().mockResolvedValue(makeDebtEnvelope([])),
+    } as unknown as ReturnType<typeof getFiscalDataService>);
+    const result = await runToolContract(getDebtTool, input);
+    expect(JSON.stringify(result.structuredContent)).toContain('mode=latest without dates');
+    expect(contentText(result.content)).toContain('mode=latest without dates');
+  });
 
   it('uses US Eastern date for the future boundary (UTC already next day, ET still Dec 23)', async () => {
     // 2026-12-24 02:00 UTC is 2026-12-23 21:00 EST

@@ -4,7 +4,12 @@
  */
 
 import type { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, validationError } from '@cyanheads/mcp-ts-core/errors';
+import {
+  forbidden,
+  JsonRpcErrorCode,
+  serviceUnavailable,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import type { FilterCondition, FiscalDataEnvelope } from '@/services/fiscal-data/types.js';
@@ -246,17 +251,26 @@ function pagedFetchPage(rows: RateRow[]) {
       } = {},
     ) => {
       let matched = [...rows].sort((a, b) => b.record_date.localeCompare(a.record_date));
+      if (opts.sort === 'record_date') matched.reverse();
+      if (opts.sort === 'effective_date') {
+        matched.sort((a, b) => a.effective_date.localeCompare(b.effective_date));
+      }
       for (const f of opts.filters ?? []) {
         const value = String(f.value);
         if (f.field === 'country') {
           const wanted = new Set(Array.isArray(f.value) ? f.value : [f.value]);
-          matched = matched.filter((r) => wanted.has(r.country));
+          // Treasury omits parenthesized labels from in, while eq returns them.
+          matched = matched.filter(
+            (r) => wanted.has(r.country) && !(f.operator === 'in' && r.country.includes('(')),
+          );
         } else if (f.field === 'record_date' && f.operator === 'eq') {
           matched = matched.filter((r) => r.record_date === value);
         } else if (f.field === 'record_date' && f.operator === 'gte') {
           matched = matched.filter((r) => r.record_date >= value);
         } else if (f.field === 'record_date' && f.operator === 'lte') {
           matched = matched.filter((r) => r.record_date <= value);
+        } else if (f.field === 'effective_date' && f.operator === 'lte') {
+          matched = matched.filter((r) => r.effective_date <= value);
         }
       }
       const pageNumber = opts.pageNumber ?? 1;
@@ -314,6 +328,347 @@ describe('getExchangeRatesTool', () => {
     vi.mocked(getFiscalDataService).mockReturnValue({
       fetchPage: vi.fn().mockResolvedValue(makeRatesEnvelope(SAMPLE_ROWS)),
     } as unknown as ReturnType<typeof getFiscalDataService>);
+  });
+
+  it('uses each country’s own newest quarter before collapsing labels', async () => {
+    usePaged([
+      ...MIXED_DATE_ROWS,
+      {
+        country: 'Germany',
+        currency: 'Mark',
+        country_currency_desc: 'Germany-Mark',
+        record_date: '2008-03-31',
+        effective_date: '2008-03-31',
+        exchange_rate: '1.6869',
+      },
+    ]);
+    const reply = await runToolContract(getExchangeRatesTool, { countries: ['Germany', 'Japan'] });
+    expect(reply.structuredContent).toMatchObject({
+      total_records: 2,
+      mixed_record_dates: true,
+      notice: expect.stringContaining('Euro Zone'),
+    });
+    const text = contentText(reply.content);
+    expect(text).toContain('Euro Zone');
+    expect(text).not.toContain('Germany-Mark');
+  });
+
+  it('infers a series and distinguishes unknown countries from missing quarters', async () => {
+    usePaged(MIXED_DATE_ROWS);
+    const reply = await runToolContract(getExchangeRatesTool, {
+      countries: ['Japan', 'Germany', 'Atlantis'],
+      start_date: '2026-1-1',
+    });
+    expect(reply.structuredContent).toMatchObject({
+      total_records: 1,
+      retrieved_records: 1,
+      notice: expect.stringContaining('series'),
+    });
+    const text = contentText(reply.content);
+    expect(text).toContain('2025-03-31');
+    expect(text).toContain('Atlantis');
+    expect(text).toContain('Germany');
+  });
+
+  it.each([{}, { countries: ['Japan'] }])(
+    'explains an empty range and omits blank dates for %j',
+    async (extra) => {
+      usePaged(MIXED_DATE_ROWS);
+      const reply = await runToolContract(getExchangeRatesTool, {
+        mode: 'series',
+        ...extra,
+        end_date: '2000-01-01',
+      });
+      expect(reply.structuredContent).toMatchObject({
+        total_records: 0,
+        retrieved_records: 0,
+        notice: expect.stringContaining('quarter-end'),
+      });
+      expect(contentText(reply.content)).not.toContain('As of:');
+      expect(contentText(reply.content)).toContain('2026-06-30');
+    },
+  );
+
+  it.each([
+    ['2026-7-14', '6.85'],
+    ['2026-07-15', '10.35'],
+  ])('limits eligible amendments on %s with and without a country', async (date, expected) => {
+    usePaged(AMENDED_QUARTER_ROWS);
+    for (const extra of [{}, { countries: ['Bolivia'] }]) {
+      const reply = await runToolContract(getExchangeRatesTool, { ...extra, date });
+      expect(reply.structuredContent).toMatchObject({
+        rates: expect.arrayContaining([expect.objectContaining({ exchange_rate: expected })]),
+      });
+      expect(contentText(reply.content)).toContain(expected);
+    }
+  });
+
+  it('resolves a missed spelling beside an exact name without dropping either', async () => {
+    usePaged(MIXED_DATE_ROWS);
+    const reply = await runToolContract(getExchangeRatesTool, { countries: 'jápán, Germany' });
+    expect(reply.structuredContent).toMatchObject({
+      total_records: 2,
+      notice: expect.stringContaining('Japan'),
+    });
+    expect(contentText(reply.content)).toContain('jápán');
+  });
+
+  it('rejects empty comma-separated country names', () => {
+    expect(getExchangeRatesTool.input.safeParse({ countries: 'Japan, ,Mexico' }).success).toBe(
+      false,
+    );
+  });
+
+  it.each(['Japan', '["Japan"]'])(
+    'keeps scalar and encoded array repairs for %s',
+    async (countries) => {
+      usePaged(MIXED_DATE_ROWS);
+      const reply = await runToolContract(getExchangeRatesTool, { countries });
+      expect(reply.structuredContent).toMatchObject({
+        total_records: 1,
+        rates: [{ country: 'Japan' }],
+      });
+    },
+  );
+
+  it('fails with the earliest effective date before history and suppresses future amendments', async () => {
+    usePaged(SAMPLE_ROWS);
+    const reply = await runToolContract(getExchangeRatesTool, { date: '2026-03-30' });
+    expect(reply.structuredContent).toMatchObject({
+      error: { data: { reason: 'no_data_for_date' } },
+    });
+    expect(contentText(reply.content)).toContain('2026-03-31');
+  });
+
+  it('distinguishes an unknown country from a known one before its first record', async () => {
+    usePaged(MIXED_DATE_ROWS);
+    const early = await runToolContract(getExchangeRatesTool, {
+      countries: ['Japan'],
+      date: '2025-03-31',
+    });
+    expect(early.structuredContent).toMatchObject({
+      total_records: 0,
+      notice: expect.stringContaining('no eligible'),
+    });
+    const missing = await runToolContract(getExchangeRatesTool, { countries: ['South Korea'] });
+    expect(missing.structuredContent).toMatchObject({
+      error: { data: { reason: 'country_not_found' } },
+    });
+    expect(contentText(missing.content)).toContain('try Korea');
+  });
+
+  it('retains parenthesized country labels in a mixed list and honors the same date bounds', async () => {
+    const khmer = {
+      country: 'Cambodia (Khmer)',
+      currency: 'Riel',
+      country_currency_desc: 'Cambodia (Khmer)-Riel',
+      exchange_rate: '4051.0',
+      record_date: '2019-09-30',
+      effective_date: '2019-09-30',
+    };
+    usePaged([...MIXED_DATE_ROWS, khmer]);
+    const countries = ['Japan', 'Cambodia (Khmer)'];
+    const latest = await runToolContract(getExchangeRatesTool, { countries });
+    expect(latest.structuredContent).toMatchObject({
+      total_records: 2,
+      rates: [{ country: 'Japan' }, khmer],
+    });
+    const range = await runToolContract(getExchangeRatesTool, {
+      countries,
+      start_date: '2025-01-01',
+    });
+    expect(range.structuredContent).toMatchObject({
+      total_records: 1,
+      notice: expect.stringContaining('2019-09-30'),
+    });
+    expect(contentText(range.content)).not.toContain('4051.0');
+  });
+
+  describe('lookups beside rows already served', () => {
+    const KHMER: RateRow = {
+      record_date: '2019-09-30',
+      country: 'Cambodia (Khmer)',
+      currency: 'Riel',
+      country_currency_desc: 'Cambodia (Khmer)-Riel',
+      exchange_rate: '4051.0',
+      effective_date: '2019-09-30',
+    };
+    type PageCall = { fields?: string[]; filters?: FilterCondition[] };
+
+    /** Serve the fixture, except that requests `down` matches fail with `error`. */
+    function useFailing(down: (call: PageCall) => boolean, error: Error) {
+      const serve = pagedFetchPage([...MIXED_DATE_ROWS, KHMER]);
+      const fetchPage = vi.fn((ctx: unknown, endpoint: string, call: PageCall = {}) =>
+        down(call) ? Promise.reject(error) : serve(ctx, endpoint, call),
+      );
+      vi.mocked(getFiscalDataService).mockReturnValue({ fetchPage } as unknown as ReturnType<
+        typeof getFiscalDataService
+      >);
+    }
+    const selects = (names: string) => (call: PageCall) => call.fields?.join() === names;
+    const asks = (value: string) => (call: PageCall) =>
+      call.filters?.some((f) => f.field === 'country' && String(f.value) === value) ?? false;
+    const outage = serviceUnavailable('HTTP 503');
+
+    it.each<
+      [
+        string,
+        z.input<typeof getExchangeRatesTool.input>,
+        (call: PageCall) => boolean,
+        Error,
+        string,
+      ]
+    >([
+      [
+        'the name list is down',
+        { countries: ['Japan', 'Atlantis'] },
+        selects('country'),
+        outage,
+        'Atlantis',
+      ],
+      [
+        'the name list is refused',
+        { countries: ['Japan', 'Atlantis'] },
+        selects('country'),
+        forbidden('HTTP 403'),
+        'Atlantis',
+      ],
+      [
+        'a resolved name cannot be read',
+        { countries: ['Japan', 'korea'] },
+        asks('Japan,Korea'),
+        outage,
+        'Korea',
+      ],
+      [
+        'a parenthesized name cannot be read',
+        { countries: ['Japan', KHMER.country] },
+        asks(KHMER.country),
+        outage,
+        KHMER.country,
+      ],
+      [
+        'the history walk is down',
+        { countries: ['Japan', 'Germany'], start_date: '2026-01-01' },
+        selects('country,record_date'),
+        outage,
+        'Germany',
+      ],
+    ])('keeps the rates in hand when %s', async (_label, input, down, error, unread) => {
+      useFailing(down, error);
+      const reply = await runToolContract(getExchangeRatesTool, input);
+
+      expect(reply.isError).toBeFalsy();
+      const { rates, notice } = reply.structuredContent as {
+        rates: { country: string }[];
+        notice: string;
+      };
+      expect(rates.map((rate) => rate.country)).toEqual(['Japan']);
+      expect(notice).toContain(unread);
+      // An unread name is unknown, never absent and never dated.
+      expect(notice).not.toMatch(/not found|Published dates span|no quarter-end/);
+      const text = contentText(reply.content);
+      expect(text).toContain('162.38');
+      expect(text).toContain(unread);
+    });
+
+    it('still explains an empty range when the span probes are down', async () => {
+      useFailing(selects('record_date'), outage);
+      const reply = await runToolContract(getExchangeRatesTool, {
+        start_date: '2026-05-10',
+        end_date: '2026-05-11',
+      });
+      expect(reply.structuredContent).toMatchObject({
+        total_records: 0,
+        notice: expect.stringContaining('No quarter-end record_date matched'),
+      });
+    });
+
+    it('fails as an outage when a misspelling is all there was to answer', async () => {
+      useFailing(selects('country'), outage);
+      const reply = await runToolContract(getExchangeRatesTool, { countries: ['japan'] });
+      expect(reply.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.ServiceUnavailable },
+      });
+    });
+
+    it('passes a cancellation through instead of serving the partial answer', async () => {
+      const controller = new AbortController();
+      const reason = new DOMException('stopped', 'AbortError');
+      useFailing((call) => {
+        if (!selects('country')(call)) return false;
+        controller.abort(reason);
+        return true;
+      }, reason);
+      const ctx = createMockContext({
+        errors: getExchangeRatesTool.errors,
+        signal: controller.signal,
+      });
+      const input = getExchangeRatesTool.input.parse({ countries: ['Japan', 'Atlantis'] });
+      await expect(getExchangeRatesTool.handler(input, ctx)).rejects.toBe(reason);
+    });
+  });
+
+  it('dates a spelling match that lands on a retired label and names the current one', async () => {
+    const row = (country: string, record_date: string): RateRow => ({
+      record_date,
+      effective_date: record_date,
+      country,
+      currency: 'Kyat',
+      country_currency_desc: `${country}-Kyat`,
+      exchange_rate: record_date === '2018-09-30' ? '1562.0' : '2100.0',
+    });
+    usePaged([
+      ...MIXED_DATE_ROWS,
+      row('Myanmar', '2026-06-30'),
+      row('Burma Myanmar', '2018-09-30'),
+    ]);
+
+    const retired = await runToolContract(getExchangeRatesTool, { countries: ['Burma/Myanmar'] });
+    const { notice } = retired.structuredContent as { notice: string };
+    expect(notice).toContain(
+      'Burma Myanmar was last published for 2018-09-30, and the newest quarter is 2026-06-30. That quarter lists Myanmar.',
+    );
+    expect(contentText(retired.content)).toContain('That quarter lists Myanmar.');
+
+    const current = await runToolContract(getExchangeRatesTool, { countries: ['MYANMAR'] });
+    expect(current.structuredContent).toMatchObject({
+      notice: 'Resolved country "MYANMAR" to "Myanmar".',
+    });
+  });
+
+  it('offers no current names when only a common word is shared', async () => {
+    const row = (country: string, record_date = '2026-06-30'): RateRow => ({
+      record_date,
+      effective_date: record_date,
+      country,
+      currency: 'Unit',
+      country_currency_desc: `${country}-Unit`,
+      exchange_rate: '1.5',
+    });
+    usePaged([
+      row('Czech Republic'),
+      row('Dominican Republic'),
+      row('Central African Republic'),
+      row('Slovak Republic', '2019-09-30'),
+    ]);
+    const reply = await runToolContract(getExchangeRatesTool, {
+      countries: ['slovak republic'],
+      date: '2026-07-01',
+    });
+    const { notice } = reply.structuredContent as { notice: string };
+    expect(notice).toContain(
+      'Slovak Republic was last published for 2019-09-30, and the newest eligible quarter is 2026-06-30.',
+    );
+    expect(notice).not.toContain('Czech');
+  });
+
+  it('says where the published names are when part of a list is unknown', async () => {
+    usePaged(MIXED_DATE_ROWS);
+    const reply = await runToolContract(getExchangeRatesTool, { countries: ['Japan', 'Atlantis'] });
+    const pointer = `treasury_query_dataset on ${RATES_ENDPOINT}`;
+    expect(reply.structuredContent).toMatchObject({ notice: expect.stringContaining(pointer) });
+    expect(contentText(reply.content)).toContain('Atlantis');
   });
 
   it('returns latest quarter rates', async () => {
@@ -443,6 +798,8 @@ describe('getExchangeRatesTool', () => {
 
   describe('mixed record dates', () => {
     it('reports every returned row as sharing one date when they do', async () => {
+      // A country-specific Euro row needs guidance even when all dates agree.
+      usePaged(quarterRows('2026-03-31', 2));
       const ctx = createMockContext({ errors: getExchangeRatesTool.errors });
       const input = getExchangeRatesTool.input.parse({ mode: 'latest' });
       const result = await getExchangeRatesTool.handler(input, ctx);

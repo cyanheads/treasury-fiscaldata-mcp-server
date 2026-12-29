@@ -158,6 +158,52 @@ describe('getInterestRatesTool', () => {
     } as unknown as ReturnType<typeof getFiscalDataService>);
   });
 
+  it('uses a category on a miss and keeps inferred-series guidance', async () => {
+    const fetchPage = useServiceSequence([
+      makeRatesEnvelope([]),
+      makeRatesEnvelope([]),
+      makeRatesEnvelope([]),
+      makeRatesEnvelope(SAMPLE_ROWS),
+      makeRatesEnvelope(SAMPLE_ROWS.slice(0, 2)),
+    ]);
+    const reply = await runToolContract(getInterestRatesTool, {
+      security_type: 'marketable',
+      start_date: '2026-4-1',
+    });
+    expect(reply.structuredContent).toMatchObject({
+      total_records: 2,
+      notice: expect.stringContaining('mode=series'),
+    });
+    expect(contentText(reply.content)).toContain('Marketable');
+    expect(fetchPage.mock.calls.at(-1)?.[2]?.filters).toContainEqual({
+      field: 'security_type_desc',
+      operator: 'eq',
+      value: 'Marketable',
+    });
+  });
+
+  it('suggests colliding historical spellings without selecting one', async () => {
+    useServiceSequence([
+      makeRatesEnvelope([]),
+      makeRatesEnvelope(
+        ['TotalMarketable', 'Total Marketable']
+          .map((security_desc, i) => ({
+            security_desc,
+            record_date: i ? '2026-04-30' : '2005-01-31',
+            security_type_desc: 'Marketable',
+            avg_interest_rate_amt: '1',
+          }))
+          .reverse(),
+      ),
+    ]);
+    const reply = await runToolContract(getInterestRatesTool, { security_type: 'totalmarketable' });
+    expect(reply.structuredContent).toMatchObject({
+      total_records: 0,
+      notice: expect.stringContaining('TotalMarketable'),
+    });
+    expect(contentText(reply.content)).toContain('Total Marketable');
+  });
+
   it('returns latest rates for all security types', async () => {
     const ctx = createMockContext({ errors: getInterestRatesTool.errors });
     const input = getInterestRatesTool.input.parse({ mode: 'latest' });
