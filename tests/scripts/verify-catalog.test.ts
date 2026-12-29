@@ -10,6 +10,7 @@ import {
   auditEntry,
   type CatalogFinding,
   isBlocking,
+  latestAward,
   type ProbeResult,
   renderReport,
 } from '../../scripts/verify-catalog.js';
@@ -33,6 +34,66 @@ const live = (fields: string[], dataTypes?: Record<string, string>): ProbeResult
 });
 
 describe('auditEntry', () => {
+  it('blocks stale active publications even with matching fields', () => {
+    const finding = auditEntry(
+      entry('/v1/example', ['record_date']),
+      {
+        ok: true,
+        fields: ['record_date'],
+        lastUpdated: '2026-10-01',
+      },
+      '2026-12-29',
+    );
+    expect(isBlocking(finding)).toBe(true);
+    expect(renderReport([finding])).toContain('2026-10-01');
+  });
+  it('checks completed auction dates independently of fresh announcements', () => {
+    const table = {
+      ...entry('/v1/accounting/od/treasury_securities_auctions_v2', []),
+      update_cadence: 'Daily',
+    };
+    const completedAuction = latestAward({
+      data: [
+        { comp_auction_close_date: '2026-12-31', grand_total_par_awarded: 'null' },
+        { comp_auction_close_date: '2026-10-15', grand_total_par_awarded: '100' },
+      ],
+    });
+    expect(completedAuction).toBe('2026-10-15');
+    for (const [date, blocked] of [
+      [completedAuction, true],
+      [null, true],
+      ['2026-12-24', false],
+    ] as const) {
+      expect(
+        isBlocking(
+          auditEntry(
+            table,
+            { ok: true, fields: [], lastUpdated: '2026-12-28', completedAuction: date },
+            '2026-12-29',
+          ),
+        ),
+      ).toBe(blocked);
+    }
+  });
+
+  it.each([
+    ['Daily', '2026-12-24', false],
+    ['Daily', '2026-10-01', true],
+    ['As Needed', '2025-10-01', false],
+    ['Daily (Discontinued)', '2018-01-01', false],
+    ['Monthly', null, true],
+  ] as const)('assesses %s published %s', (cadence, lastUpdated, blocked) => {
+    expect(
+      isBlocking(
+        auditEntry(
+          { ...entry('/v1/example', []), update_cadence: cadence },
+          { ok: true, fields: [], lastUpdated },
+          '2026-12-29',
+        ),
+      ),
+    ).toBe(blocked);
+  });
+
   it('reports nothing when every listed field exists and nothing upstream is missed', () => {
     const finding = auditEntry(
       entry('/v2/accounting/od/debt_to_penny', ['record_date', 'tot_pub_debt_out_amt']),

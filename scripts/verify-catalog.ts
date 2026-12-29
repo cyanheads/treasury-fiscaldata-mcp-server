@@ -26,9 +26,12 @@
  */
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DATASETS } from '../src/services/fiscal-data/datasets.js';
+import { z } from 'zod';
+import { DATASETS, historicalPublications } from '../src/services/fiscal-data/datasets.js';
+import { subtractDays, todayEasternDate } from '../src/services/fiscal-data/date-input.js';
 import { BASE_URL } from '../src/services/fiscal-data/fiscal-data-service.js';
 import type { DatasetEntry } from '../src/services/fiscal-data/types.js';
+import { readDirectory } from './generate-catalog.js';
 
 /** How many endpoints to probe at once — enough to be quick, gentle upstream. */
 const CONCURRENCY = 4;
@@ -42,13 +45,21 @@ export interface TypeMismatch {
 
 /** Field metadata read back from one endpoint, or why it could not be read. */
 export type ProbeResult =
-  { ok: true; fields: string[]; dataTypes?: Record<string, string> } | { ok: false; error: string };
+  | {
+      ok: true;
+      fields: string[];
+      dataTypes?: Record<string, string>;
+      lastUpdated?: string | null;
+      completedAuction?: string | null;
+    }
+  | { ok: false; error: string };
 
 /** What the catalog and the live endpoint disagree about, for one entry. */
 export interface CatalogFinding {
   /** Field names the catalog publishes that the endpoint does not have. */
   absent: string[];
   endpoint: string;
+  freshness?: string;
   name: string;
   /** Listed fields whose catalog `type` disagrees with live `meta.dataTypes`. */
   typeMismatches?: TypeMismatch[];
@@ -59,7 +70,11 @@ export interface CatalogFinding {
 }
 
 /** Diff one catalog entry against the field names and types its endpoint reports. */
-export function auditEntry(entry: DatasetEntry, probe: ProbeResult): CatalogFinding {
+export function auditEntry(
+  entry: DatasetEntry,
+  probe: ProbeResult,
+  today = todayEasternDate(),
+): CatalogFinding {
   const identity = { endpoint: entry.endpoint, name: entry.name };
   if (!probe.ok) return { ...identity, unreachable: probe.error, absent: [], unlisted: [] };
 
@@ -76,17 +91,56 @@ export function auditEntry(entry: DatasetEntry, probe: ProbeResult): CatalogFind
       }
     }
   }
+  const freshness = checkPublication(entry, probe, today);
   return {
     ...identity,
+    ...(freshness && { freshness }),
     absent: listedNames.filter((name) => !live.has(name)),
     unlisted: probe.fields.filter((name) => !listed.has(name)),
     ...(typeMismatches.length > 0 && { typeMismatches }),
   };
 }
 
+/**
+ * last_updated tracks publication even when record_date represents future issues or old fiscal periods.
+ * Allow a holiday week for daily feeds and a reporting delay on top of longer cycles.
+ */
+const maximumAgeDays = new Map([
+  ['Daily', 7],
+  ['Monthly', 45],
+  ['Quarterly', 110],
+  ['Semi-Annually', 215],
+  ['Annually', 425],
+]);
+
+function checkPublication(
+  entry: DatasetEntry,
+  probe: Extract<ProbeResult, { ok: true }>,
+  today: string,
+) {
+  if (probe.lastUpdated === undefined) return;
+  const historical = historicalPublications.get(entry.endpoint);
+  if (historical && historical !== probe.lastUpdated)
+    return 'Publication changed. Recheck the historical designation.';
+  const age = maximumAgeDays.get(entry.update_cadence);
+  if (!age) return;
+  const cutoff = subtractDays(today, age);
+  if (!probe.lastUpdated || probe.lastUpdated < cutoff || probe.lastUpdated > today) {
+    return `${entry.update_cadence} publication expected since ${cutoff}, last update ${probe.lastUpdated ?? 'unknown'}`;
+  }
+  if (
+    entry.endpoint === auctionPath &&
+    (!probe.completedAuction || probe.completedAuction < cutoff || probe.completedAuction > today)
+  ) {
+    return `No recent completed auction. Latest award date: ${probe.completedAuction ?? 'unknown'}`;
+  }
+  return;
+}
+
 /** A finding blocks when it names something a caller would be sent to and fail on. */
 export function isBlocking(finding: CatalogFinding): boolean {
   return (
+    finding.freshness !== undefined ||
     finding.unreachable !== undefined ||
     finding.absent.length > 0 ||
     (finding.typeMismatches?.length ?? 0) > 0
@@ -102,6 +156,7 @@ export function renderReport(findings: CatalogFinding[]): string {
 
   for (const finding of blocking) {
     lines.push('', `✗ ${finding.endpoint} — ${finding.name}`);
+    if (finding.freshness) lines.push(`    ${finding.freshness}`);
     if (finding.unreachable) lines.push(`    endpoint unreachable: ${finding.unreachable}`);
     if (finding.absent.length > 0) {
       lines.push(`    listed but absent upstream: ${finding.absent.join(', ')}`);
@@ -128,45 +183,78 @@ export function renderReport(findings: CatalogFinding[]): string {
   return lines.join('\n');
 }
 
-/** Read one endpoint's field names and types out of `meta.labels` and `meta.dataTypes`. */
-async function probeEndpoint(endpoint: string): Promise<ProbeResult> {
-  let response: Response;
+const auctionPath = '/v1/accounting/od/treasury_securities_auctions_v2';
+const metadata = z.object({
+  meta: z.object({
+    labels: z.record(z.string(), z.string()),
+    dataTypes: z.record(z.string(), z.string()),
+  }),
+});
+const auctions = z.object({
+  data: z.array(
+    z.object({ comp_auction_close_date: z.iso.date(), grand_total_par_awarded: z.string() }),
+  ),
+});
+
+/** Never count an announcement or issue date as evidence of a completed auction. */
+export function latestAward(body: unknown) {
+  return (
+    auctions.parse(body).data.find((row) => row.grand_total_par_awarded !== 'null')
+      ?.comp_auction_close_date ?? null
+  );
+}
+
+async function probeEndpoint(
+  endpoint: string,
+  lastUpdated: string | null | undefined,
+): Promise<ProbeResult> {
+  if (lastUpdated === undefined)
+    return { ok: false, error: 'No longer published in the Treasury directory' };
+  const signal = AbortSignal.timeout(30000);
   try {
-    response = await fetch(`${BASE_URL}${endpoint}?page[size]=1`, {
-      headers: { Accept: 'application/json' },
-    });
+    const response = await fetch(`${BASE_URL}${endpoint}?page[size]=1`, { signal });
+    if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
+    const { meta } = metadata.parse(await response.json());
+    const result = {
+      ok: true,
+      fields: Object.keys(meta.labels),
+      dataTypes: meta.dataTypes,
+      lastUpdated,
+    } as const;
+    if (endpoint !== auctionPath) return result;
+    const awards = await fetch(
+      `${BASE_URL}${endpoint}?fields=comp_auction_close_date,grand_total_par_awarded&sort=-comp_auction_close_date&page[size]=100`,
+      { signal },
+    );
+    if (!awards.ok) return { ok: false, error: `Award lookup HTTP ${awards.status}` };
+    return { ...result, completedAuction: latestAward(await awards.json()) };
   } catch (error) {
-    return { ok: false, error: `request failed: ${(error as Error).message}` };
+    return { ok: false, error: `Verification failed: ${String(error)}` };
   }
-
-  if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
-
-  const body = (await response.json()) as {
-    meta?: { dataTypes?: Record<string, string>; labels?: Record<string, string> };
-  };
-  const labels = body.meta?.labels;
-  if (!labels) return { ok: false, error: 'response carried no meta.labels' };
-  const dataTypes = body.meta?.dataTypes;
-  if (!dataTypes) return { ok: false, error: 'response carried no meta.dataTypes' };
-
-  return { ok: true, fields: Object.keys(labels), dataTypes };
 }
 
 async function main(): Promise<void> {
   const findings: CatalogFinding[] = [];
+  const publications = new Map((await readDirectory()).map((d) => [d.endpoint, d.lastUpdated]));
+  const bundled = new Set(DATASETS.map((d) => d.endpoint));
+  const missing = [...publications.keys()].filter((path) => !bundled.has(path));
+  if (missing.length)
+    console.error(`New directory paths: ${missing.join(', ')}. Run bun run generate:catalog.`);
 
   for (let i = 0; i < DATASETS.length; i += CONCURRENCY) {
     const batch = DATASETS.slice(i, i + CONCURRENCY);
     findings.push(
       ...(await Promise.all(
-        batch.map(async (entry) => auditEntry(entry, await probeEndpoint(entry.endpoint))),
+        batch.map(async (entry) =>
+          auditEntry(entry, await probeEndpoint(entry.endpoint, publications.get(entry.endpoint))),
+        ),
       )),
     );
   }
 
   console.log(renderReport(findings));
 
-  if (findings.some(isBlocking)) {
+  if (missing.length || findings.some(isBlocking)) {
     console.error('\nCatalog verification failed — correct the entries above in datasets.ts.');
     process.exit(1);
   }
