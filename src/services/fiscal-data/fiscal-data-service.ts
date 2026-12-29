@@ -388,12 +388,13 @@ export class FiscalDataService {
   }
 
   /**
-   * The API answers a type-mismatched value on a numeric column (`INTEGER`,
-   * `CURRENCY0`, `CURRENCY`, `NUMBER`, `PERCENTAGE`) with `503 text/html`.
+   * The API answers a type-mismatched value on a numeric column
+   * ({@link INTEGER_DATA_TYPES}, {@link DECIMAL_DATA_TYPES}) with `503 text/html`.
    * On a filtered 503, one bare `?page[size]=1` probe reads `meta.dataTypes`
    * within the shared signal/budget; if a filter value does not match its
    * numeric type (with `eq:null` always allowed), fail immediately as
-   * `invalid_filter` with zero retries. Any probe failure, non-200 answer,
+   * `invalid_filter` with zero retries. `inspectTypes` sees the types first and
+   * can throw to correct or refuse a date. Any probe failure, non-200 answer,
    * missing `meta.dataTypes`, non-numeric column, or valid numeric value
    * returns `undefined` so the normal retryable `ServiceUnavailable` path runs.
    */

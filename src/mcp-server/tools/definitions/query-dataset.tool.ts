@@ -310,9 +310,8 @@ export const queryDatasetTool = tool('treasury_query_dataset', {
 
     /**
      * One flush at the end — `ctx.enrich.notice` is last-wins, so an earlier
-     * call would be erased by a later one. Three sources can fire on the same
-     * request: an off-catalog endpoint, a staged canvas table, and an empty
-     * match.
+     * call would be erased by a later one, and several of these can fire on
+     * the same request.
      */
     const noticeSegments: string[] = [];
     if (input.page_count && input.page_count > pageCount)
