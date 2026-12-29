@@ -8,13 +8,14 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { markdownValue } from '@/mcp-server/tools/markdown-encoding.js';
+import { markdownValue, quotedNotice } from '@/mcp-server/tools/markdown-encoding.js';
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
+import { tableNameKey } from '@/services/canvas-bridge/table-name-key.js';
 
 export const dataframeDescribeTool = tool('treasury_dataframe_describe', {
   title: 'Describe Treasury Dataframes',
   description:
-    'List DataCanvas dataframes materialized by treasury_query_dataset, treasury_get_debt, treasury_get_interest_rates, and treasury_get_exchange_rates. Each entry surfaces source tool, query parameters, creation/expiry timestamps, row count, and column schema. Use this tool before treasury_dataframe_query to discover table names and column types. Requires CANVAS_PROVIDER_TYPE=duckdb.',
+    'List DataCanvas dataframes materialized by treasury_query_dataset, treasury_get_debt, treasury_get_interest_rates, treasury_get_exchange_rates, treasury_get_yield_curve and treasury_dataframe_query (register_as). Each entry surfaces source tool, query parameters, creation/expiry timestamps, row count, and column schema. Use this tool before treasury_dataframe_query to discover table names and column types. Requires CANVAS_PROVIDER_TYPE=duckdb.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   errors: [
@@ -31,16 +32,21 @@ export const dataframeDescribeTool = tool('treasury_dataframe_describe', {
       .string()
       .optional()
       .describe(
-        'Optional dataframe table name (df_XXXXX_XXXXX) to describe a single dataframe. Omit to list all active dataframes.',
+        'Case-insensitive table name from canvas_id or registered_as. Omit to list all active dataframes.',
       ),
   }),
+
+  enrichment: {
+    notice: z.string().optional().describe('Why no tables matched and which names are available.'),
+  },
+  enrichmentTrailer: { notice: { render: quotedNotice } },
 
   output: z.object({
     dataframes: z
       .array(
         z
           .object({
-            name: z.string().describe('Canvas table name (df_XXXXX_XXXXX).'),
+            name: z.string().describe('Stored table name, with its original spelling.'),
             source_tool: z.string().describe('Treasury tool that produced this dataframe.'),
             query_params: z
               .record(z.string(), z.unknown())
@@ -81,7 +87,7 @@ export const dataframeDescribeTool = tool('treasury_dataframe_describe', {
           })
           .describe('Provenance and schema for one dataframe.'),
       )
-      .describe('Active dataframes for this tenant, newest first. Empty when none are registered.'),
+      .describe('Active dataframes for this tenant, newest first. Empty when none match.'),
   }),
 
   async handler(input, ctx) {
@@ -90,7 +96,16 @@ export const dataframeDescribeTool = tool('treasury_dataframe_describe', {
       throw ctx.fail('canvas_unavailable', 'DataCanvas is not configured on this server.');
     }
 
-    const entries = await bridge.describe(ctx, input.name?.trim() || undefined);
+    const tables = await bridge.describe(ctx);
+    const name = input.name?.trim();
+    const key = name && tableNameKey(name);
+    const entries = key ? tables.filter((t) => tableNameKey(t.tableName) === key) : tables;
+    if (entries.length === 0) {
+      const available = tables.length
+        ? `Available tables: ${tables.map((t) => t.tableName).join(', ')}.`
+        : 'No active dataframes.';
+      ctx.enrich.notice(name ? `Table "${name}" is not staged. ${available}` : available);
+    }
     return {
       dataframes: entries.map((meta) => ({
         name: meta.tableName,
@@ -117,9 +132,7 @@ export const dataframeDescribeTool = tool('treasury_dataframe_describe', {
   },
 
   format: (result) => {
-    if (result.dataframes.length === 0) {
-      return [{ type: 'text', text: 'No active dataframes.' }];
-    }
+    if (result.dataframes.length === 0) return [];
     const lines: string[] = [`**${result.dataframes.length} active dataframe(s):**\n`];
     for (const df of result.dataframes) {
       const truncated = df.truncated

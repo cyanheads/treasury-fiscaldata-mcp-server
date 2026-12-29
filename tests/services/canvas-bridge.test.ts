@@ -41,6 +41,23 @@ function makeCanvas(absoluteCapMs = 7 * DAY): DataCanvas {
   return canvas;
 }
 
+it('removes a registered table when provenance cannot be saved', async () => {
+  const canvas = makeCanvas();
+  const bridge = new CanvasBridge(canvas);
+  const ctx = createMockContext();
+  const instance = await canvas.acquireShared(ctx, { stateKey: 'canvas-id' });
+  vi.spyOn(ctx.state, 'set').mockRejectedValueOnce(new Error('write failed'));
+  expect(
+    await bridge.registerDataframe(ctx, {
+      rows: [{ n: '2' }],
+      sourceTool: 'treasury_query_dataset',
+      queryParams: {},
+    }),
+  ).toBeUndefined();
+  expect(await instance.describe({ kind: 'table' })).toEqual([]);
+  expect(await recordKeys(ctx)).toEqual([]);
+});
+
 function advance(ms: number): void {
   vi.setSystemTime(Date.now() + ms);
 }
@@ -181,8 +198,7 @@ describe('describe, drop, and the expiry sweep mint no canvas', () => {
     const ctx = createMockContext();
 
     expect(await bridge.describe(ctx)).toEqual([]);
-    expect(await bridge.describe(ctx, 'df_ABCDE_FGHIJ')).toEqual([]);
-    expect(await bridge.drop(ctx, 'df_ABCDE_FGHIJ')).toBe(false);
+    expect(await bridge.drop(ctx, 'df_ABCDE_FGHIJ')).toBeUndefined();
     expect(canvas.countForTenant(ctx)).toBe(0);
     expect(await ctx.state.get('canvas-id')).toBeNull();
   });
@@ -294,7 +310,7 @@ describe('table expiry', () => {
     const { bridge, canvas, ctx, older, newer } = await oneExpiredOneLive();
     expect(await onCanvas(canvas, ctx)).toEqual([newer, older].sort());
 
-    expect(await bridge.drop(ctx, newer)).toBe(true);
+    expect(await bridge.drop(ctx, newer)).toBe(newer);
 
     expect(await recordKeys(ctx)).toEqual([]);
     expect(await onCanvas(canvas, ctx)).toEqual([]);
@@ -473,8 +489,41 @@ describe('a register_as record carries the column types the canvas holds', () =>
     const { meta } = await bridge.query(ctx, SQL, { registerAs: 'df_typed' });
 
     expect(meta?.columnSchema).toEqual(COLUMNS);
-    expect((await bridge.describe(ctx, 'df_typed')).map((m) => m.columnSchema)).toEqual([COLUMNS]);
+    expect(await bridge.describe(ctx)).toMatchObject([
+      { tableName: 'df_typed', columnSchema: COLUMNS },
+    ]);
   });
+
+  it.each(['describe', 'write', 'cancel'])(
+    'rolls back register_as on a %s failure',
+    async (step) => {
+      const canvas = makeCanvas();
+      const bridge = new CanvasBridge(canvas);
+      const controller = new AbortController();
+      const ctx = createMockContext({ signal: controller.signal });
+      const instance = await canvas.acquireShared(ctx, { stateKey: 'canvas-id' });
+      const failure = new Error(step);
+      if (step === 'describe')
+        vi.spyOn(DuckdbProvider.prototype, 'describe').mockRejectedValueOnce(failure);
+      if (step === 'write') vi.spyOn(ctx.state, 'set').mockRejectedValueOnce(failure);
+      // The next request shares storage but has a fresh signal. An aborted ctx.state cannot read.
+      const reader = step === 'cancel' ? createMockContext() : ctx;
+      if (step === 'cancel') {
+        await reader.state.set('canvas-id', instance.canvasId);
+        vi.spyOn(ctx.state, 'set').mockImplementationOnce(async (key, value, options) => {
+          await reader.state.set(key, value, options);
+          controller.abort(failure);
+        });
+      }
+      await expect(bridge.query(ctx, SQL, { registerAs: 'df_unrecorded' })).rejects.toBe(failure);
+      expect(await instance.describe({ kind: 'table' })).toEqual([]);
+      if (step === 'cancel') {
+        expect(await recordKeys(reader)).toEqual(['df-meta/df_unrecorded']);
+        expect(await bridge.describe(reader)).toEqual([]);
+      }
+      expect(await recordKeys(reader)).toEqual([]);
+    },
+  );
 
   it('writes no record for a table dropped before its types were read', async () => {
     const bridge = new CanvasBridge(makeCanvas());

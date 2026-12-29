@@ -73,6 +73,14 @@ function declaredRecovery(reason: string): string | undefined {
 }
 
 describe('dataframeQueryTool', () => {
+  it('does not present a row with a lost projection as complete', async () => {
+    resolveWith(makeQueryResult([{ x: 1, 'x:1': 3 }], 1, ['x', 'x:1', 'x:1']));
+    const wire = await runToolContract(dataframeQueryTool, {
+      sql: 'SELECT 1 AS x, 2 AS x, 3 AS "x:1"',
+    });
+    expect(wire.structuredContent).toMatchObject({ error: { data: { reason: 'invalid_sql' } } });
+    expect(contentText(wire.content)).toContain('alias');
+  });
   it('throws canvas_unavailable when bridge is not configured', async () => {
     vi.mocked(getCanvasBridge).mockReturnValue(undefined);
 
@@ -685,6 +693,25 @@ describe('dataframeQueryTool', () => {
       expect(contentText(wire.content)).toContain('"`df_fallback`"');
     });
 
+    it('declares query_out_of_memory and gives recovery on both surfaces', async () => {
+      rejectWith(
+        databaseError('Out of Memory Error: could not allocate block', {
+          reason: 'query_out_of_memory',
+        }),
+      );
+      const wire = await runToolContract(dataframeQueryTool, { sql: 'SELECT 1 AS x' });
+      const hint = declaredRecovery('query_out_of_memory');
+      expect(hint).toContain('Filter');
+      expect(wire.isError).toBe(true);
+      expect(wire.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.DatabaseError,
+          data: { reason: 'query_out_of_memory', recovery: { hint } },
+        },
+      });
+      expect(readParagraphs(contentText(wire.content))).toContain(`Recovery: ${hint}`);
+    });
+
     it('passes export_out_of_memory DatabaseError through untouched', async () => {
       const original = databaseError('Out of Memory Error: could not allocate block', {
         reason: DUCKDB_ERROR_REASONS.exportOutOfMemory,
@@ -1190,6 +1217,82 @@ describe('refusals from a real canvas', () => {
       expect(readParagraphs(contentText(result.content))).toContain(`Recovery: ${hint}`);
     },
   );
+
+  it('keeps SQL column types for aggregate expressions without changing text ordering', async () => {
+    await useRealBridge();
+    const wire = await runToolContract(dataframeQueryTool, {
+      sql: "SELECT MAX(amt) AS lexical, MAX(TRY_CAST(NULLIF(amt, 'null') AS INTEGER)) AS numeric_max FROM (VALUES ('2'), ('11')) AS t(amt)",
+    });
+    expect(wire.structuredContent).toMatchObject({ rows: [{ lexical: '2', numeric_max: 11 }] });
+    expect(readTables(contentText(wire.content))[0]?.rows).toEqual([['2', '11']]);
+  });
+
+  it('preserves distinct engine keys and refuses a colliding result before rendering', async () => {
+    await useRealBridge();
+    const distinct = await runToolContract(dataframeQueryTool, { sql: 'SELECT 1 AS x, 2 AS x' });
+    expect(distinct.structuredContent).toMatchObject({
+      columns: ['x', 'x:1'],
+      rows: [{ x: 1, 'x:1': 2 }],
+    });
+    const sql = 'SELECT 1 AS x, 2 AS x, 3 AS "x:1"';
+    const stored = await runToolContract(dataframeQueryTool, { sql, register_as: 'df_collisions' });
+    expect(stored.structuredContent).toMatchObject({ rows: [{ x: 1, x_1: 2, 'x:1': 3 }] });
+    for (const preview of [0, 1]) {
+      const wire = await runToolContract(dataframeQueryTool, { sql, preview });
+      expect(wire.structuredContent).toMatchObject({
+        error: {
+          data: { reason: 'invalid_sql', recovery: { hint: expect.stringContaining('alias') } },
+        },
+      });
+      expect(contentText(wire.content)).toContain('alias');
+    }
+  });
+
+  it('directs a missing column to the stored schema on both surfaces', async () => {
+    await useRealBridge();
+    const wire = await runToolContract(dataframeQueryTool, {
+      sql: "SELECT absent FROM (VALUES ('12')) AS t(amt)",
+    });
+    expect(wire.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'invalid_sql',
+          recovery: { hint: expect.stringContaining('treasury_dataframe_describe') },
+        },
+      },
+    });
+    expect(contentText(wire.content)).toContain('staged column');
+    expect(contentText(wire.content)).not.toContain('Only SELECT');
+  });
+
+  it('explains sorting and extrema on Treasury text columns', () => {
+    for (const description of [
+      dataframeQueryTool.description,
+      dataframeQueryTool.input.shape.sql.description,
+    ]) {
+      expect(description).toContain('MIN');
+      expect(description).toContain('MAX');
+      expect(description).toContain('ORDER BY');
+    }
+  });
+
+  it('preserves the binder’s cast advice on both surfaces for a VARCHAR aggregate', async () => {
+    await useRealBridge();
+    const wire = await runToolContract(dataframeQueryTool, {
+      sql: "SELECT sum(amt) FROM (VALUES ('12'::VARCHAR)) AS t(amt)",
+    });
+    expect(wire.isError).toBe(true);
+    expect(wire.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'invalid_sql',
+          recovery: { hint: expect.stringContaining('TRY_CAST') },
+        },
+      },
+    });
+    expect(contentText(wire.content)).toContain('TRY_CAST');
+  });
 
   it('preserves Conversion TRY_CAST hint when casting a staged VARCHAR column fails', async () => {
     const { bridge, sharedCtx } = await useRealBridge();

@@ -37,7 +37,7 @@ function cellText(value: unknown): string {
 export const dataframeQueryTool = tool('treasury_dataframe_query', {
   title: 'Query Treasury Dataframes',
   description:
-    'Run a single-statement SELECT against DataCanvas dataframes registered by treasury_query_dataset, treasury_get_debt, treasury_get_interest_rates, and treasury_get_exchange_rates. Read-only: writes, DDL, DROP, COPY, PRAGMA, ATTACH, and external-file table functions are rejected. System catalogs (information_schema, pg_catalog, sqlite_master, duckdb_*) are denied at the bridge layer. Tables staged from Treasury API rows hold every column as VARCHAR — CAST to DECIMAL or DATE for arithmetic and date comparisons; a register_as table keeps the column types its SELECT produced. Use treasury_dataframe_describe to list available table names and column schemas before querying.',
+    'Run a single-statement SELECT against DataCanvas dataframes registered by treasury_query_dataset, treasury_get_debt, treasury_get_interest_rates, treasury_get_exchange_rates and treasury_get_yield_curve. Read-only: writes, DDL, DROP, COPY, PRAGMA, ATTACH, and external-file table functions are rejected. System catalogs (information_schema, pg_catalog, sqlite_master, duckdb_*) are denied at the bridge layer. Tables staged from Treasury API rows hold every column as VARCHAR — CAST to DECIMAL or DATE before arithmetic, numeric or date comparisons, ORDER BY, MIN and MAX. A register_as table keeps the column types its SELECT produced. Use treasury_dataframe_describe to list available table names and column schemas before querying.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   enrichment: {
@@ -75,7 +75,7 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
     {
       reason: 'invalid_sql',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'SQL is not a SELECT, fails to parse or prepare, references a file path, contains DDL/DML, or uses disallowed table functions',
+      when: 'SQL is not a SELECT, fails to parse or prepare, references a file path, contains DDL/DML, uses disallowed table functions, or produces conflicting output names',
       recovery:
         'Only SELECT statements are permitted. Reference dataframes by name from treasury_dataframe_describe.',
     },
@@ -85,6 +85,14 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
       when: 'SQL prepared as a valid SELECT but failed during execution on staged data (e.g., type conversion on "null" or non-numeric strings, invalid regex or strptime pattern, numeric overflow, or invalid table-function arguments)',
       recovery:
         "Use TRY_CAST or NULLIF(..., 'null') when converting VARCHAR columns, fix invalid function arguments, or call treasury_dataframe_describe to inspect staged column types.",
+    },
+    {
+      reason: 'query_out_of_memory',
+      code: JsonRpcErrorCode.DatabaseError,
+      thrownBy: 'service',
+      when: 'DuckDB cannot complete the query within the shared canvas memory limit',
+      recovery:
+        'Filter rows before aggregating, select fewer columns, or aggregate in stages. If other queries are running, retry once they finish. If the query still does not fit, ask the operator to raise CANVAS_DEFAULT_MEMORY_LIMIT_MB.',
     },
     {
       reason: 'register_as_clash',
@@ -98,7 +106,7 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
       code: JsonRpcErrorCode.NotFound,
       when: 'A df_<id> table named in the SQL is not on the canvas — its TTL expired, it was dropped, or it was never registered',
       recovery:
-        'Call treasury_dataframe_describe to list live tables, or re-stage the rows by passing canvas_id to treasury_query_dataset, or to treasury_get_debt, treasury_get_interest_rates, or treasury_get_exchange_rates with mode=series.',
+        'Call treasury_dataframe_describe to list live tables. To stage the rows again, pass canvas_id to treasury_query_dataset or use treasury_get_yield_curve, treasury_get_debt, treasury_get_interest_rates, or treasury_get_exchange_rates with mode=series and canvas_id.',
     },
     {
       reason: 'invalid_query_bounds',
@@ -114,7 +122,7 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
       .string()
       .min(1)
       .describe(
-        'Single-statement SELECT against df_<id> tables. Tables staged from Treasury API rows hold every value as VARCHAR (strings), per the API contract — CAST to DECIMAL or DATE for arithmetic and date comparisons; a register_as table keeps the column types its SELECT produced. Example: SELECT record_date, CAST(tot_pub_debt_out_amt AS DECIMAL) AS debt FROM df_xxxxx ORDER BY record_date DESC LIMIT 10.',
+        'Single-statement SELECT against df_<id> tables. Tables staged from Treasury API rows hold every value as VARCHAR (strings), per the API contract — CAST to DECIMAL or DATE before arithmetic, numeric or date comparisons, ORDER BY, MIN and MAX. A register_as table keeps the column types its SELECT produced. Example: SELECT record_date, CAST(tot_pub_debt_out_amt AS DECIMAL(38, 6)) AS debt FROM df_xxxxx ORDER BY record_date DESC LIMIT 10.',
       ),
     register_as: z
       .string()
@@ -289,17 +297,29 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
        * reason onto invalid_sql, keeping the specific one as `canvas_reason`.
        */
       if (typeof reason === 'string' && INVALID_SQL_REASONS.has(reason)) {
-        throw ctx.fail(
-          'invalid_sql',
-          msg,
-          { canvas_reason: reason, ...ctx.recoveryFor('invalid_sql') },
-          { cause: err },
-        );
+        const binder = err.data?.binderMessage;
+        const recovery =
+          typeof binder !== 'string'
+            ? ctx.recoveryFor('invalid_sql').recovery
+            : binder.startsWith('Binder Error:')
+              ? {
+                  hint: "Check staged column names and types with treasury_dataframe_describe. Treasury stores columns as text under the source names. For numeric operations use TRY_CAST(NULLIF(col, 'null') AS DECIMAL(38, 6)). For date functions use TRY_CAST(col AS DATE). For function calls, check argument types and counts.",
+                }
+              : (err.data?.recovery ?? ctx.recoveryFor('invalid_sql').recovery);
+        throw ctx.fail('invalid_sql', msg, { canvas_reason: reason, recovery }, { cause: err });
       }
       throw err;
     }
 
     const { result, meta } = queryOutput;
+    // A generated suffix can coincide with an explicit alias, losing one value in the row object.
+    if (new Set(result.columns).size !== result.columns.length) {
+      throw ctx.fail('invalid_sql', 'The query produced conflicting column names.', {
+        recovery: {
+          hint: 'Give each projected column a distinct alias with AS, then run the SELECT again.',
+        },
+      });
+    }
 
     ctx.log.info('Dataframe query executed', {
       rowCount: result.rowCount,
@@ -309,7 +329,7 @@ export const dataframeQueryTool = tool('treasury_dataframe_query', {
 
     if (result.rowCount === 0) {
       ctx.enrich.notice(
-        'Query returned 0 rows. Verify dataframe names (use treasury_dataframe_describe) and check your WHERE conditions. Columns staged from Treasury API rows are VARCHAR — use CAST for numeric and date comparisons.',
+        'Query returned 0 rows. Verify dataframe names (use treasury_dataframe_describe) and check your WHERE conditions. Columns staged from Treasury API rows are VARCHAR — use CAST for arithmetic, numeric and date comparisons, ORDER BY, MIN and MAX.',
       );
     } else if (result.truncated) {
       /**

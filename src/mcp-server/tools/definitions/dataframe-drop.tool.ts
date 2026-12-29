@@ -10,7 +10,7 @@ import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 const definition = tool('treasury_dataframe_drop', {
   title: 'Drop Treasury Dataframe',
   description:
-    'Delete one staged Treasury dataframe and its provenance from this tenant’s DataCanvas. Use the exact name returned as canvas_id by a data tool, registered_as by treasury_dataframe_query, or name by treasury_dataframe_describe. This removes local staged data only; it does not change Treasury data upstream. Requires CANVAS_PROVIDER_TYPE=duckdb and TREASURY_DATAFRAME_DROP_ENABLED=true.',
+    'Delete one staged Treasury dataframe and its provenance from this tenant’s DataCanvas. Names match without regard to ASCII letter case. Use the name returned as canvas_id by a data tool, registered_as by treasury_dataframe_query, or name by treasury_dataframe_describe. This removes local staged data only; it does not change Treasury data upstream. Requires CANVAS_PROVIDER_TYPE=duckdb and TREASURY_DATAFRAME_DROP_ENABLED=true.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: true,
@@ -23,7 +23,7 @@ const definition = tool('treasury_dataframe_drop', {
       .min(1)
       .regex(/\S/)
       .describe(
-        'Exact dataframe table name from treasury_dataframe_describe, a data tool’s canvas_id, or treasury_dataframe_query registered_as. Must contain at least one non-whitespace character.',
+        'Case-insensitive dataframe table name from treasury_dataframe_describe, a data tool’s canvas_id, or treasury_dataframe_query registered_as. Must contain at least one non-whitespace character.',
       ),
   }),
   output: z.object({
@@ -49,12 +49,13 @@ const definition = tool('treasury_dataframe_drop', {
     const bridge = getCanvasBridge();
     if (!bridge)
       throw ctx.fail('canvas_unavailable', 'DataCanvas is not configured on this server.');
-    if (!(await bridge.drop(ctx, input.name))) {
+    const name = await bridge.drop(ctx, input.name);
+    if (!name) {
       throw ctx.fail('missing_table', `Dataframe "${input.name}" does not exist for this tenant.`, {
         tableName: input.name,
       });
     }
-    return { name: input.name, dropped: true };
+    return { name, dropped: true };
   },
   format: (result) => [
     { type: 'text', text: `Dropped dataframe ${result.name}. dropped: ${result.dropped}` },

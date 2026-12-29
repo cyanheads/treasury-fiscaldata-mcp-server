@@ -22,6 +22,7 @@ import {
 import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { idGenerator } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
+import { tableNameKey } from '@/services/canvas-bridge/table-name-key.js';
 
 /** Per-table provenance + expiry metadata persisted in `ctx.state`. */
 export interface DataframeMeta {
@@ -130,19 +131,26 @@ export class CanvasBridge {
       // Every inferred column is nullable; Treasury data is sparse.
       const schema = inferSchemaFromRows(options.rows);
 
-      const result = await instance.registerTable(tableName, options.rows, { schema });
+      ctx.signal.throwIfAborted();
+      const result = await instance.registerTable(tableName, options.rows, {
+        schema,
+        signal: ctx.signal,
+      });
 
-      const meta: DataframeMeta = {
-        tableName: result.tableName,
-        sourceTool: options.sourceTool,
-        queryParams: options.queryParams,
-        ...recordWindow(),
-        rowCount: result.rowCount,
-        truncated: options.truncated ?? false,
-        maxRows: options.maxRows,
-        columnSchema: schema,
-      };
-      await ctx.state.set(`${META_PREFIX}${result.tableName}`, meta);
+      const meta = await this.recordTable(
+        ctx,
+        instance,
+        {
+          tableName: result.tableName,
+          sourceTool: options.sourceTool,
+          queryParams: options.queryParams,
+          ...recordWindow(),
+          rowCount: result.rowCount,
+          truncated: options.truncated ?? false,
+          maxRows: options.maxRows,
+        },
+        schema,
+      );
 
       ctx.log.info('Dataframe registered', {
         tableName: result.tableName,
@@ -157,6 +165,8 @@ export class CanvasBridge {
         columnSchema: schema,
       };
     } catch (error) {
+      if (ctx.signal.aborted || (error instanceof Error && error.name === 'AbortError'))
+        throw error;
       ctx.log.warning('Dataframe registration failed', {
         error: error instanceof Error ? error.message : String(error),
         sourceTool: options.sourceTool,
@@ -171,7 +181,7 @@ export class CanvasBridge {
    * deleted: the records are read before the canvas's table list, so a table
    * committing in between has its table listed too and keeps its record.
    */
-  async describe(ctx: Context, tableName?: string): Promise<DataframeMeta[]> {
+  async describe(ctx: Context): Promise<DataframeMeta[]> {
     const instance = await this.liveCanvas(ctx);
     if (!instance) return [];
     const records = await this.sweepExpired(ctx, instance);
@@ -187,9 +197,7 @@ export class CanvasBridge {
     }
     if (orphaned.length > 0) await ctx.state.deleteMany(orphaned);
 
-    return live
-      .filter((meta) => tableName === undefined || meta.tableName === tableName)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return live.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   async query(
@@ -210,44 +218,66 @@ export class CanvasBridge {
       signal: ctx.signal,
     });
 
-    let meta: DataframeMeta | undefined;
-    if (registerAs && result.tableName) {
-      // The SELECT decides the column types, so read them off the new table.
-      const [table] = await instance.describe({
-        tableName: result.tableName,
-        kind: 'table',
-        signal: ctx.signal,
-      });
-      if (!table) {
-        throw notFound(
-          `Canvas table "${result.tableName}" was dropped before its record was written.`,
-          { reason: 'missing_table', tableName: result.tableName },
-        );
-      }
-      meta = {
-        tableName: result.tableName,
-        sourceTool: options.sourceTool ?? 'treasury_dataframe_query',
-        queryParams: options.queryParams ?? { sql },
-        ...recordWindow(),
-        rowCount: result.rowCount,
-        truncated: false,
-        maxRows: undefined,
-        columnSchema: table.columns,
-      };
-      await ctx.state.set(`${META_PREFIX}${result.tableName}`, meta);
-    }
-
-    return meta ? { result, meta } : { result };
+    if (!registerAs || !result.tableName) return { result };
+    const meta = await this.recordTable(ctx, instance, {
+      tableName: result.tableName,
+      sourceTool: options.sourceTool ?? 'treasury_dataframe_query',
+      queryParams: options.queryParams ?? { sql },
+      ...recordWindow(),
+      rowCount: result.rowCount,
+      truncated: false,
+      maxRows: undefined,
+    });
+    return { result, meta };
   }
 
-  /** Remove a tenant's staged table and its matching provenance record. */
-  async drop(ctx: Context, tableName: string): Promise<boolean> {
+  /** A table without provenance cannot be listed, dropped by name or expired. */
+  private async recordTable(
+    ctx: Context,
+    instance: CanvasInstance,
+    details: Omit<DataframeMeta, 'columnSchema'>,
+    schema?: DescribedColumn[],
+  ): Promise<DataframeMeta> {
+    const { tableName } = details;
+    const key = `${META_PREFIX}${tableName}`;
+    try {
+      ctx.signal.throwIfAborted();
+      // SELECT determines the stored types for register_as.
+      const columnSchema =
+        schema ??
+        (await instance.describe({ tableName, kind: 'table', signal: ctx.signal }))[0]?.columns;
+      if (!columnSchema) {
+        throw notFound(`Canvas table "${tableName}" was dropped before its record was written.`, {
+          reason: 'missing_table',
+          tableName,
+        });
+      }
+      const meta = { ...details, columnSchema };
+      await ctx.state.set(key, meta);
+      ctx.signal.throwIfAborted();
+      return meta;
+    } catch (error) {
+      /**
+       * An aborted ctx.state rejects immediately. Finish the drop before returning the
+       * cancellation. The next describe purges any record committed during the abort.
+       */
+      await instance.drop(tableName);
+      if (!ctx.signal.aborted) await ctx.state.delete(key);
+      throw error;
+    }
+  }
+
+  /** Only a stored identifier reaches DuckDB. Delete provenance under its original spelling. */
+  async drop(ctx: Context, tableName: string): Promise<string | undefined> {
     const instance = await this.liveCanvas(ctx);
-    if (!instance) return false;
-    await this.sweepExpired(ctx, instance);
-    const dropped = await instance.drop(tableName);
-    await ctx.state.delete(`${META_PREFIX}${tableName}`);
-    return dropped;
+    if (!instance) return;
+    const key = tableNameKey(tableName.trim());
+    const records = await this.sweepExpired(ctx, instance);
+    const record = records.find(({ meta }) => tableNameKey(meta.tableName) === key);
+    if (!record) return;
+    const dropped = await instance.drop(record.meta.tableName);
+    await ctx.state.delete(record.key);
+    return dropped ? record.meta.tableName : undefined;
   }
 
   /** The tenant's canvas, minted once when none is live. Records kept for a dead canvas go first. */

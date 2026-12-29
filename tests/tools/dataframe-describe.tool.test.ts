@@ -72,20 +72,25 @@ describe('dataframeDescribeTool', () => {
   });
 
   it.each([
-    [{ name: '  df_ABCDE_FGHIJ  ' }, 'df_ABCDE_FGHIJ'],
-    [{ name: 'df_ABCDE_FGHIJ' }, 'df_ABCDE_FGHIJ'],
-    [{ name: '   ' }, undefined],
-    [{}, undefined],
-  ])('asks the bridge for %j as %j', async (raw, requested) => {
-    const describeTables = vi.fn().mockResolvedValue([]);
+    ['  df_ABCDE_FGHIJ  ', ['df_ABCDE_FGHIJ']],
+    ['DF_abcde_fghij', ['df_ABCDE_FGHIJ']],
+    [' ', ['df_ABCDE_FGHIJ', 'df_second']],
+    [undefined, ['df_ABCDE_FGHIJ', 'df_second']],
+    ['df_other', []],
+  ] as const)('returns only matching names for %s', async (name, expected) => {
+    const describeTables = vi
+      .fn()
+      .mockResolvedValue([SAMPLE_META, { ...SAMPLE_META, tableName: 'df_second' }]);
     vi.mocked(getCanvasBridge).mockReturnValue({
       describe: describeTables,
     } as unknown as ReturnType<typeof getCanvasBridge>);
     const ctx = createMockContext({ errors: dataframeDescribeTool.errors });
-
-    await dataframeDescribeTool.handler(dataframeDescribeTool.input.parse(raw), ctx);
-
-    expect(describeTables).toHaveBeenCalledExactlyOnceWith(ctx, requested);
+    const result = await dataframeDescribeTool.handler(
+      dataframeDescribeTool.input.parse({ name }),
+      ctx,
+    );
+    expect(result.dataframes.map((df) => df.name)).toEqual(expected);
+    expect(describeTables).toHaveBeenCalledTimes(1);
   });
 
   it('reports truncation, its cap, and an unrecorded nullable on both surfaces', async () => {
@@ -289,11 +294,16 @@ describe('dataframeDescribeTool', () => {
     expect(text).not.toContain('- Params:');
   });
 
-  it('formats empty state', () => {
-    const result = { dataframes: [] };
-    const blocks = dataframeDescribeTool.format!(result);
-    const text = (blocks[0] as { text: string }).text;
-    expect(text).toContain('No active dataframes');
+  it('reports an empty canvas on both surfaces', async () => {
+    vi.mocked(getCanvasBridge).mockReturnValue({
+      describe: vi.fn().mockResolvedValue([]),
+    } as unknown as ReturnType<typeof getCanvasBridge>);
+    const wire = await runToolContract(dataframeDescribeTool, {});
+    expect(wire.structuredContent).toMatchObject({
+      dataframes: [],
+      notice: 'No active dataframes.',
+    });
+    expect(contentText(wire.content)).toContain('No active dataframes');
   });
 });
 

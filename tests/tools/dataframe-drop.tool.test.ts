@@ -46,10 +46,23 @@ async function stage() {
   return { service, name: registered!.tableName };
 }
 
+async function dropName(name: string) {
+  const { dataframeDropTool } = await import(
+    '@/mcp-server/tools/definitions/dataframe-drop.tool.js'
+  );
+  expect(dataframeDropTool).not.toHaveProperty('__mcpDisabled');
+  const seededTool: typeof dataframeDropTool = {
+    ...dataframeDropTool,
+    // Reuse the fixture's real storage so the contract call sees the staged table.
+    handler: (input, context) => dataframeDropTool.handler(input, { ...context, state: ctx.state }),
+  };
+  return runToolContract(seededTool, { name }, { context: { tenantId: 'drop-test' } });
+}
+
 describe('dataframe lifecycle', () => {
   it('stages, describes and queries rows through the existing bridge', async () => {
     const { service, name } = await stage();
-    expect(await service.describe(ctx, name)).toMatchObject([{ tableName: name, rowCount: 1 }]);
+    expect(await service.describe(ctx)).toMatchObject([{ tableName: name, rowCount: 1 }]);
     expect((await service.query(ctx, `SELECT amount FROM "${name}"`)).result.rows).toEqual([
       { amount: '42' },
     ]);
@@ -75,21 +88,7 @@ describe('treasury_dataframe_drop', () => {
       sourceTool: 'treasury_query_dataset',
       queryParams: {},
     });
-    const { dataframeDropTool } = await import(
-      '@/mcp-server/tools/definitions/dataframe-drop.tool.js'
-    );
-    expect(dataframeDropTool).not.toHaveProperty('__mcpDisabled');
-    const seededTool: typeof dataframeDropTool = {
-      ...dataframeDropTool,
-      // Reuse the fixture's real storage so the contract call sees the staged table.
-      handler: (input, context) =>
-        dataframeDropTool.handler(input, { ...context, state: ctx.state }),
-    };
-    const result = await runToolContract(
-      seededTool,
-      { name },
-      { context: { tenantId: 'drop-test' } },
-    );
+    const result = await dropName(name);
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toEqual({ name, dropped: true });
     expect(result.content).toEqual([
@@ -98,12 +97,61 @@ describe('treasury_dataframe_drop', () => {
     // Read before any describe, whose orphan sweep would delete a record the drop left.
     expect(await ctx.state.get(`df-meta/${name}`)).toBeNull();
     expect(await ctx.state.get(`df-meta/${other!.tableName}`)).not.toBeNull();
-    expect(await service.describe(ctx, name)).toEqual([]);
+    expect((await service.describe(ctx)).map((meta) => meta.tableName)).not.toContain(name);
     await expect(service.query(ctx, `SELECT * FROM "${name}"`)).rejects.toMatchObject({
       data: { reason: 'missing_table' },
     });
-    expect(await service.describe(ctx, other!.tableName)).toHaveLength(1);
+    expect(await service.describe(ctx)).toMatchObject([{ tableName: other!.tableName }]);
   });
+
+  it('looks up stored case, distinguishes a miss, then removes the table and its provenance', async () => {
+    const service = await bridge();
+    await service.query(ctx, 'SELECT 11 AS amount', { registerAs: 'df_Typed' });
+    await service.query(ctx, 'SELECT 12 AS amount', { registerAs: 'df_Typed_2' });
+    const { dataframeDescribeTool } = await import(
+      '@/mcp-server/tools/definitions/dataframe-describe.tool.js'
+    );
+    const seededDescribe: typeof dataframeDescribeTool = {
+      ...dataframeDescribeTool,
+      handler: (input, context) =>
+        dataframeDescribeTool.handler(input, { ...context, state: ctx.state }),
+    };
+    const describeName = (name: string) =>
+      runToolContract(seededDescribe, { name }, { context: { tenantId: 'drop-test' } });
+
+    const found = await describeName('  DF_TYPED ');
+    expect(found.structuredContent).toMatchObject({ dataframes: [{ name: 'df_Typed' }] });
+    expect(JSON.stringify(found.content)).toContain('df_Typed');
+    const miss = await describeName('df_typed_3');
+    expect(miss.structuredContent).toMatchObject({
+      dataframes: [],
+      notice: expect.stringContaining('df_Typed_2'),
+    });
+    expect(JSON.stringify(miss.content)).toContain('df_Typed_2');
+    expect(JSON.stringify(miss.content)).not.toContain('No active dataframes');
+    const dropped = await dropName('DF_TYPED');
+    expect(dropped.structuredContent).toEqual({ name: 'df_Typed', dropped: true });
+    expect(JSON.stringify(dropped.content)).toContain('df_Typed');
+    expect(await ctx.state.get('df-meta/df_Typed')).toBeNull();
+    expect(await ctx.state.get('df-meta/df_Typed_2')).not.toBeNull();
+    expect((await dropName('df_typed')).structuredContent).toMatchObject({
+      error: { data: { reason: 'missing_table' } },
+    });
+    expect((await service.describe(ctx)).map((entry) => entry.tableName)).toEqual(['df_Typed_2']);
+  });
+
+  it.each(['123-bad', 'select', 'x'.repeat(64)])(
+    'treats %s as missing on a populated canvas',
+    async (name) => {
+      const { service } = await stage();
+      const wire = await dropName(name);
+      expect(wire.structuredContent).toMatchObject({
+        error: { code: -32001, data: { reason: 'missing_table' } },
+      });
+      expect(JSON.stringify(wire.content)).toContain('treasury_dataframe_describe');
+      expect(await service.describe(ctx)).toHaveLength(1);
+    },
+  );
 
   it('returns missing_table with actionable recovery on both surfaces', async () => {
     await bridge();
@@ -148,7 +196,7 @@ describe('treasury_dataframe_drop', () => {
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({ error: { code: -32602 } });
       expect(JSON.stringify(result.content)).toContain('name');
-      expect(await service.describe(ctx, stagedName)).toHaveLength(1);
+      expect(await service.describe(ctx)).toMatchObject([{ tableName: stagedName }]);
     },
   );
 
@@ -165,6 +213,6 @@ describe('treasury_dataframe_drop', () => {
     expect(result.structuredContent).toMatchObject({
       error: { data: { reason: 'missing_table' } },
     });
-    expect(await service.describe(ctx, name)).toHaveLength(1);
+    expect(await service.describe(ctx)).toMatchObject([{ tableName: name }]);
   });
 });
